@@ -1,0 +1,244 @@
+#!/bin/bash
+
+# Dev servers of your projects: your processes listening on a TCP port whose working folder is a
+# project in your home folder. Desktop apps and daemons run in the home folder itself or a hidden
+# folder in it, so they're left out. A server's helper processes that listen too (like Astro's
+# workerd) are shown and stopped with it.
+#
+# Usage: archype-servers                      pick servers to stop (j/k, Space marks several, q quits)
+#        archype-servers list                 list them
+#        archype-servers stop <port|pid>...   stop the servers with these ports or process IDs
+#        archype-servers stop all
+#
+# Stopping sends SIGTERM to the server and every process under it, then SIGKILL to whatever is left
+# after STOP_TIMEOUT. Programs that started it (npm run dev, sh -c, a file watcher) are stopped too,
+# so nothing restarts it. Terminals, interactive shells and editors above it never are.
+
+STOP_TIMEOUT=5 # seconds
+
+# Programs that run a server for you and may restart it when it dies
+RUNNERS=" npm npx pnpm pnpx yarn bun bunx nodemon concurrently npm-run-all run-p run-s turbo nx tsx
+  vite-node uv uvx poetry pipenv hatch make just cargo go air watchexec entr mise "
+SHELLS=" sh bash dash zsh fish "
+# Interpreters are named after the script they run: `node .../node_modules/astro/bin/astro.mjs dev`
+# is "astro dev"
+INTERPRETERS=" node bun deno python ruby php perl "
+
+declare -A PARENT CHILDREN PORTS
+declare -A SELF # this script and the processes above it, which are never stopped
+declare -a SERVERS # top pid<TAB>ports<TAB>project<TAB>command<TAB>running for
+
+# A process's command line as words, in the array named $2. Programs that rename themselves
+# (npm sets "npm run dev") have it all in one string.
+argv_of() {
+  local -n words=$2
+  mapfile -d '' -t words <"/proc/$1/cmdline" 2>/dev/null || return 1
+  ((${#words[@]})) || return 1
+  if ((${#words[@]} == 1)) && [[ ${words[0]} == *" "* ]]; then
+    read -ra words <<<"${words[0]}"
+  fi
+}
+
+# "program args...", with interpreters named after their script
+describe() {
+  local -a argv
+  argv_of "$1" argv || return 1
+  local name=${argv[0]##*/} first=1
+  if [[ $INTERPRETERS == *" ${name%%[0-9.]*} "* && -n ${argv[1]} && ${argv[1]} != -* ]]; then
+    if [[ ${argv[1]} =~ .*node_modules/((@[^/]+/)?[^/.][^/]*)/ ]]; then
+      name=${BASH_REMATCH[1]}
+    else
+      name=${argv[1]##*/}
+      name=${name%.*}
+    fi
+    first=2
+  fi
+  echo "$name ${argv[*]:first}"
+}
+
+is_runner() {
+  local -a argv
+  argv_of "$1" argv || return 1
+  local name
+  name=$(describe "$1") || return 1
+  name=${name%% *}
+  if [[ $SHELLS == *" ${argv[0]##*/} "* ]]; then
+    # Only a shell running a command (sh -c), not one you type in
+    [[ ${argv[1]} == -*c* ]]
+  else
+    [[ $RUNNERS == *" $name "* ]]
+  fi
+}
+
+cwd_of() {
+  readlink "/proc/$1/cwd" 2>/dev/null
+}
+
+in_project() {
+  local cwd
+  cwd=$(cwd_of "$1") || return 1
+  [[ $cwd == "$HOME"/* && ${cwd#"$HOME"/} != .* ]]
+}
+
+project_of() {
+  local cwd
+  cwd=$(cwd_of "$1")
+  git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || echo "$cwd"
+}
+
+collect() {
+  local pid ppid port
+  while read -r pid ppid; do
+    PARENT[$pid]=$ppid
+    CHILDREN[$ppid]+=" $pid"
+  done < <(ps -e -o pid=,ppid=)
+  for ((pid = $$; pid > 0; pid = ${PARENT[$pid]:-0})); do
+    SELF[$pid]=1
+  done
+
+  # ss shows the process only for your own sockets, which is what's wanted here
+  while read -r port pid; do
+    in_project "$pid" && PORTS[$pid]+=" $port"
+  done < <(ss -ltnpH | awk '{
+    n = split($4, addr, ":"); port = addr[n]; rest = $0
+    while (match(rest, /pid=[0-9]+/)) {
+      print port, substr(rest, RSTART + 4, RLENGTH - 4)
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+  }' | sort -u)
+
+  # Listening processes under another listening process are its helpers
+  local -A group_ports
+  local root p
+  for pid in "${!PORTS[@]}"; do
+    root=$pid
+    p=${PARENT[$pid]}
+    while [[ -n $p ]] && ((p > 1)); do
+      [[ -n ${PORTS[$p]} ]] && root=$p
+      p=${PARENT[$p]}
+    done
+    group_ports[$root]+="${PORTS[$pid]}"
+  done
+
+  local top project ports main others started
+  for root in "${!group_ports[@]}"; do
+    project=$(project_of "$root")
+    top=$root
+    p=${PARENT[$root]}
+    # Not up to a shell running this script: stopping the server would stop the script too
+    while [[ -n $p ]] && ((p > 1)) && [[ -z ${SELF[$p]} ]] && is_runner "$p" &&
+      [[ "$(cwd_of "$p")/" == "$project"/* ]]; do
+      top=$p
+      p=${PARENT[$p]}
+    done
+
+    ports=$(tr ' ' '\n' <<<"${group_ports[$root]}" | awk 'NF' | sort -nu | tr '\n' ' ')
+    main=${ports%% *}
+    others=$(wc -w <<<"$ports")
+    ((others > 1)) && main+=" +$((others - 1))"
+    started=$(ps -o etime= -p "$top" | tr -d ' ')
+    SERVERS+=("$top"$'\t'"$main"$'\t'"~/${project#"$HOME"/}"$'\t'"$(describe "$root")"$'\t'"$started"$'\t'" $ports")
+  done
+}
+
+# Prints the servers as a table: PORT, PROJECT, COMMAND, RUNNING FOR, PID (the last column is
+# the pid to stop; fzf hides it)
+table() {
+  {
+    printf 'PORT\tPROJECT\tCOMMAND\tRUNNING FOR\tPID\n'
+    local server
+    for server in "${SERVERS[@]}"; do
+      IFS=$'\t' read -r top main project command started _ <<<"$server"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$main" "$project" "${command:0:60}" "$started" "$top"
+    done | sort -n
+  } | column -t -s $'\t'
+}
+
+tree_of() {
+  echo "$1"
+  local child
+  for child in ${CHILDREN[$1]}; do
+    tree_of "$child"
+  done
+}
+
+stop_server() {
+  local top=$1 label=$2 pid i
+  local -a pids alive
+  if [[ -n ${SELF[$top]} ]]; then
+    echo "Not stopping $label: archype-servers runs under it" >&2
+    return 1
+  fi
+  mapfile -t pids < <(tree_of "$top")
+  kill -TERM "${pids[@]}" 2>/dev/null
+
+  for ((i = 0; i < STOP_TIMEOUT * 10; i++)); do
+    alive=()
+    for pid in "${pids[@]}"; do
+      kill -0 "$pid" 2>/dev/null && alive+=("$pid")
+    done
+    ((${#alive[@]})) || break
+    sleep 0.1
+  done
+
+  if ((${#alive[@]})); then
+    kill -KILL "${alive[@]}" 2>/dev/null
+    echo "Stopped $label (killed: it didn't exit within ${STOP_TIMEOUT}s)"
+  else
+    echo "Stopped $label"
+  fi
+}
+
+# Stops the servers matching each argument: a port, the pid shown, or the pid of any of its processes
+stop() {
+  local arg server top main project command started ports found status=0
+  for arg in "$@"; do
+    found=""
+    for server in "${SERVERS[@]}"; do
+      IFS=$'\t' read -r top main project command started ports <<<"$server"
+      if [[ $arg == all || " $ports " == *" $arg "* || " $(tree_of "$top" | tr '\n' ' ') " == *" $arg "* ]]; then
+        stop_server "$top" "${command%% *} on :${main%% *} ($project)" || status=1
+        found=1
+      fi
+    done
+    if [[ -z $found && $arg != all ]]; then
+      echo "No dev server with port or pid $arg" >&2
+      status=1
+    fi
+  done
+  return $status
+}
+
+collect
+
+if ((${#SERVERS[@]} == 0)); then
+  [[ $1 == stop && $2 != all ]] && echo "No dev servers running" >&2 && exit 1
+  echo "No dev servers running"
+  exit 0
+fi
+
+case $1 in
+list)
+  table
+  ;;
+stop)
+  shift
+  (($#)) || {
+    echo "Usage: archype-servers stop <port|pid>...|all" >&2
+    exit 1
+  }
+  stop "$@"
+  ;;
+"")
+  # A short list: no search, so plain letters work as keys
+  picked=$(table | fzf --multi --header-lines=1 --reverse --height=~50% --disabled --no-input \
+    --bind 'j:down,k:up,q:abort,space:toggle+down' \
+    --header='j/k: move   Space: select   Enter: stop   q: quit') || exit 0
+  mapfile -t pids < <(awk '{print $NF}' <<<"$picked")
+  stop "${pids[@]}"
+  ;;
+*)
+  sed -n '/^# Usage:/,/stop all$/s/^# \{0,1\}//p' "$0" >&2
+  exit 1
+  ;;
+esac

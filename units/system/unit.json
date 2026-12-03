@@ -1,5 +1,11 @@
 {
   "name": "System",
   "description": "Network, audio, bluetooth and power services.",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "system": [
+    [
+      "archype-touchpad-rebind",
+      "/usr/lib/systemd/system-sleep/archype-touchpad-rebind"
+    ]
+  ]
 }

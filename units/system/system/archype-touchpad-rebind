@@ -1,0 +1,28 @@
+#!/bin/bash
+
+# systemd-sleep hook: after resume, rebind I2C HID touchpads.
+# On the Framework laptop the touchpad (PIXA3854) sometimes stays silent after a long s2idle: no
+# interrupts, nothing in the kernel log. Rebinding its driver brings it back. Other devices on
+# i2c_hid_acpi are left alone; machines without such a touchpad do nothing.
+
+[[ "$1" == "post" ]] || exit 0
+
+driver=/sys/bus/i2c/drivers/i2c_hid_acpi
+[[ -d "$driver" ]] || exit 0
+
+for dev in "$driver"/i2c-*; do
+  [[ -e "$dev" ]] || continue
+  name="$(basename "$dev")"
+  is_touchpad=""
+  for event in "$dev"/*/input/input*/event*; do
+    [[ -e "$event" ]] || continue
+    if udevadm info -q property "/dev/input/$(basename "$event")" | grep -qx 'ID_INPUT_TOUCHPAD=1'; then
+      is_touchpad=1
+    fi
+  done
+  [[ "$is_touchpad" ]] || continue
+
+  echo "$name" >"$driver/unbind"
+  echo "$name" >"$driver/bind"
+  echo "archype: rebound touchpad $name after resume"
+done

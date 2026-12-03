@@ -133,3 +133,12 @@ Things learned the hard way. Each one cost a debugging session.
 - FreeRDP's `/scale` only takes 100/140/180; Windows' DPI is `/scale-desktop:<percent>`.
 - `Get-WinEvent` id 1074 names the process behind a shutdown; `wmiprvse.exe` is PowerShell's
   `Stop-Computer`.
+
+## Laptop hardware
+
+- The touchpad (`i2c-PIXA3854:00`, driver `i2c_hid_acpi`) sometimes stays silent after a long s2idle
+  (seen 2026-11-12 and 2026-12-02): no interrupts in `/proc/interrupts`, nothing in the kernel log.
+  Rebinding the driver fixes it, so the `system` unit installs a systemd-sleep hook
+  (`/usr/lib/systemd/system-sleep/archype-touchpad-rebind`) that rebinds every `i2c_hid_acpi` device
+  with a touchpad after each resume. Don't reload the module: the FRMW0004/FRMW0005 devices share it.
+  `journalctl -b -u systemd-suspend` shows the hook's output.

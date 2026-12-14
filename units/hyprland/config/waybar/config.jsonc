@@ -24,15 +24,15 @@
       "2": "2",
       "3": "3",
       "4": "4",
-      "5": "5"
-    },
-    "persistent-workspaces": {
-      "1": [],
-      "2": [],
-      "3": [],
-      "4": [],
-      "5": []
+      "5": "5",
+      // The second screen's workspaces (workspaces.lua): 11 is workspace 1 there
+      "11": "1",
+      "12": "2",
+      "13": "3",
+      "14": "4",
+      "15": "5"
     }
+    // 1-5 always show: Hyprland keeps them open (persistent rules in workspaces.lua)
   },
   // Icons of hidden windows (SUPER + M); a click brings one back. Other workspaces are hidden in style.css,
   // not with ignore-workspaces: waybar 0.15 then loses windows opened after it started.

@@ -22,6 +22,23 @@ Things learned the hard way. Each one cost a debugging session.
   and why `boot.sh` (which deletes and re-clones) is only for the first install.
 - Keybindings and waybar clicks run in the session environment, not a shell. `~/.local/bin` is on the
   session `PATH` only through `~/.config/uwsm/env`.
+- **Lua API** (`/usr/share/hypr/stubs/hl.meta.lua` lists it; behaviour checked on 0.57):
+  - `hyprctl eval` only prints `ok`. To see values, have the Lua write to a file.
+  - A reload throws away the whole Lua state: `hl.on` handlers, runtime binds and workspace rules,
+    globals. Nothing piles up, but anything that must survive needs a file.
+  - `hl.monitor({ output, disabled = true/false })` works at runtime but applies **asynchronously**
+    (`monitor.added`/`removed` follow); re-enabling keeps the mode and scale. `hl.get_monitors()` lists
+    enabled monitors only, `{ all = true }` the disabled ones too.
+  - `monitor:set_workspace(id)` switches that monitor without moving focus and fires no
+    `workspace.active` (that event is only for the focused monitor).
+  - `hl.dsp.window.move({ workspace, window, follow = false })` takes a window object or
+    `"address:0x…"`. A workspace that doesn't exist yet opens on the **focused** monitor.
+  - `hl.workspace_rule()` works at runtime; the newest rule for a workspace wins, `rule:set_enabled(false)`
+    drops it (and an empty persistent workspace with it).
+  - `hl.bind()` takes a Lua function; the lid is `switch:on:Lid Switch` / `switch:off:Lid Switch`.
+  - `hl.dispatch()` returns `{ ok, error, code }` instead of raising.
+  - `hyprctl output create headless <name>` / `hyprctl output remove <name>` fakes a second screen for
+    testing hotplug.
 - waybar's workspaces module only draws window icons (`workspace-taskbar`) when `format` contains
   `{windows}`. A module instance name becomes a CSS class (`hyprland/workspaces#minimized` gets
   `.minimized`), and since 0.16 so does each workspace's name (`special:hidden` gets `.hidden`), so

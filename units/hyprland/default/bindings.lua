@@ -70,18 +70,7 @@ bind("SUPER + SHIFT + code:21", "Expand window down", hl.dsp.window.resize({ x =
 bind("SUPER + mouse:272", "Move window", hl.dsp.window.drag(), { mouse = true })
 bind("SUPER + mouse:273", "Resize window", hl.dsp.window.resize(), { mouse = true })
 
--- Workspaces: SUPER + [1-0] to switch, SUPER + SHIFT + [1-0] to move the window there
-for workspace = 1, 10 do
-  local key = "code:" .. (workspace + 9)
-  bind("SUPER + " .. key, "Switch to workspace " .. workspace, hl.dsp.focus({ workspace = tostring(workspace) }))
-  bind("SUPER + SHIFT + " .. key, "Move window to workspace " .. workspace,
-    hl.dsp.window.move({ workspace = tostring(workspace) }))
-end
-
-bind("SUPER + TAB", "Next workspace", hl.dsp.focus({ workspace = "e+1" }))
-bind("SUPER + SHIFT + TAB", "Previous workspace", hl.dsp.focus({ workspace = "e-1" }))
-bind("SUPER + mouse_up", "Scroll active workspace forward", hl.dsp.focus({ workspace = "e+1" }))
-bind("SUPER + mouse_down", "Scroll active workspace backward", hl.dsp.focus({ workspace = "e-1" }))
+-- Workspaces: workspaces.lua
 
 -- Volume, brightness and media keys, with the OSD on the focused monitor
 local osd = "swayosd-client --monitor \"$(hyprctl monitors -j | jq -r '.[] | select(.focused == true).name')\""

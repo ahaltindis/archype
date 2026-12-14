@@ -20,6 +20,7 @@ end
 require("archype.hyprland.envs")
 require("archype.hyprland.autostart")
 require("archype.hyprland.bindings")
+require("archype.hyprland.workspaces")
 require("archype.hyprland.looknfeel")
 require("archype.hyprland.input")
 require("archype.hyprland.windows")

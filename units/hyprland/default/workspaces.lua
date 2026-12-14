@@ -46,14 +46,17 @@ local function screens()
   return list
 end
 
-local function focused_slot()
-  local active = hl.get_active_monitor()
-  for slot, monitor in ipairs(screens()) do
-    if active and monitor.name == active.name then
+local function slot_of(target, list)
+  for slot, monitor in ipairs(list or screens()) do
+    if target and monitor.name == target.name then
       return slot - 1
     end
   end
   return 0
+end
+
+local function focused_slot()
+  return slot_of(hl.get_active_monitor())
 end
 
 local arranging = false
@@ -190,6 +193,19 @@ local function cycle(step)
   end
 end
 
+-- The active window to the next screen, keeping its workspace; nothing with one screen
+local function move_to_next_screen()
+  local window = hl.get_active_window()
+  local list = screens()
+  if #list < 2 or not window or not is_numbered(window.workspace) then
+    return
+  end
+  local slot = (slot_of(window.workspace.monitor, list) + 1) % #list
+  local target = slot * PER_SCREEN + group(window.workspace.id)
+  hl.dispatch(hl.dsp.window.move({ workspace = tostring(target), window = window }))
+  sync()
+end
+
 for _, event in ipairs({ "hyprland.start", "config.reloaded", "monitor.added", "monitor.removed" }) do
   hl.on(event, schedule)
 end
@@ -217,6 +233,8 @@ for n = 1, PER_SCREEN do
     sync()
   end)
 end
+
+bind("SUPER + SHIFT + O", "Move window to the other screen", move_to_next_screen)
 
 bind("SUPER + TAB", "Next workspace", function() cycle(1) end)
 bind("SUPER + SHIFT + TAB", "Previous workspace", function() cycle(-1) end)

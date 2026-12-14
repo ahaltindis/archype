@@ -50,6 +50,8 @@ the external before the panel is disabled.
   rest.
 - Super+Shift+N: move the window to `10*slot + N` on its own screen and follow, like today.
 - Super+Tab / Super+Shift+Tab / Super+scroll: next / previous group that has windows on any screen.
+- Super+Shift+O: move the active window to the next screen (wrapping), same workspace, focus follows.
+  Nothing happens with one screen.
 - Dragging a window to the other screen: Hyprland already puts it on that screen's visible workspace,
   which is the same group. Nothing to do.
 
@@ -98,5 +100,5 @@ the windows that still exist back to it (into whatever group they're in by then)
 
 ## Not in this plan
 
-Resolution, scale and physical position (`monitors.lua` rules by monitor description), and bindings
-to move windows/focus between screens. Next topics after step 1.
+Resolution, scale and physical position (`monitors.lua` rules by monitor description), and a binding
+to move focus between screens. Next topics after step 1.

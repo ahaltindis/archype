@@ -6,6 +6,10 @@ prepend_keymap = [
 
   # Custom goto
   { on = [ "g", "p" ], run = "cd ~/Projects",   desc = "Go ~/Projects" },
+  { on = [ "g", "m" ], run = "cd /run/media/$USER", desc = "Go to mounted drives" },
+
+  # Drives: mount, unmount, eject, Enter jumps in (mount.yazi, installed by the disks unit)
+  { on = "M", run = "plugin mount", desc = "Mount drives" },
 
   # Download remote (sftp) files so they can be previewed; Enter downloads and opens
   { on = "F", run = "shell -- ya emit download %S", desc = "Download selected files" },

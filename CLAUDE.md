@@ -31,7 +31,7 @@ The v1 plan, decisions and the "Later" list are in `docs/v1.md`. Gotchas learned
   - `run.sh`: runs as a separate process; must be safe to run twice
   - `default/hypr.lua`: any unit can add Hyprland settings this way
   - `themes/`: linked into `~/.config/archype/themes`; `~/.config/archype/current/theme` picks one
-- Units: `preflight`, `system`, `network`, `cmd`, `hyprland`, `boot`, `cmd-essentials`, `dev`, `print-scan`.
+- Units: `preflight`, `system`, `network`, `cmd`, `hyprland`, `boot`, `cmd-essentials`, `dev`, `print-scan`, `disks`.
 - Optional units are not in `UNITS`: `archype-unit-install <name>` installs them, then `install.sh` keeps
   them updated (after the core units). `vm`: libvirt and `archype-vm` (Windows VM: unattended install,
   golden image, RDP). `remote-server`: wayvnc with the Hyprland session (user service, PAM login,

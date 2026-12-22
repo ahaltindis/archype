@@ -1,0 +1,5 @@
+{
+  "name": "Disks",
+  "description": "External drives and flash disks: mounted when plugged in, tray icon to browse, unmount and eject.",
+  "version": "1.0.0"
+}

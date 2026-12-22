@@ -1,0 +1,13 @@
+[Unit]
+Description=Archype automount for external drives (udiskie)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+# Tray icon only while a removable drive is plugged in. Browse opens the drive through xdg-open (yazi).
+ExecStart=/usr/bin/udiskie --smart-tray --appindicator --file-manager xdg-open --no-terminal
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

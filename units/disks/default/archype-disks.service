@@ -4,8 +4,9 @@ After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
-# Tray icon only while a removable drive is plugged in. Browse opens the drive through xdg-open (yazi).
-ExecStart=/usr/bin/udiskie --smart-tray --appindicator --file-manager xdg-open --no-terminal
+# No tray icon: waybar's custom/disks (archype-disk-bar) shows drives. Browse in udiskie's
+# notifications opens the drive through xdg-open (yazi).
+ExecStart=/usr/bin/udiskie --no-tray --file-manager xdg-open --no-terminal
 Restart=on-failure
 RestartSec=5
 

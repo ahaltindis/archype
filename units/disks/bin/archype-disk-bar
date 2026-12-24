@@ -1,0 +1,127 @@
+#!/bin/bash
+
+# Waybar module for removable drives (custom/disks): a disk icon while a USB stick, SD card or other
+# hotplugged drive is connected, hidden otherwise. Replaces udiskie's tray icon; udiskie still mounts
+# drives and notifies.
+#
+# Usage: archype-disk-bar watch   JSON lines for waybar, a new one whenever drives or mounts change
+#        archype-disk-bar menu    open, mount, unmount or eject a drive (waybar right-click)
+
+ICON="󰆼"
+
+# Removable drives (hotplug or removable media), as lsblk JSON, without virtual devices
+drives() {
+  lsblk -J -o NAME,PATH,TYPE,HOTPLUG,RM,SIZE,VENDOR,MODEL,FSTYPE,LABEL,MOUNTPOINTS 2>/dev/null |
+    jq '[.blockdevices[] | select(.type == "disk" and (.hotplug or .rm) and (.name | test("^(zram|loop|ram)") | not))]'
+}
+
+status() {
+  local json
+  json=$(drives)
+  if [[ $(jq length <<<"$json") == 0 ]]; then
+    echo '{"text": ""}'
+    return
+  fi
+  # Tooltip: each drive and its partitions with label and mount point (Pango markup, so escaped)
+  jq -c --arg icon "$ICON" '
+    def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+    def title: [(.vendor // "" | gsub("^\\s+|\\s+$"; "")), (.model // "" | gsub("^\\s+|\\s+$"; ""))]
+      | map(select(. != "")) | join(" ");
+    def mounts: [.mountpoints[]? | select(. != null)];
+    {
+      text: $icon,
+      class: (if [.[] | .. | objects | mounts | length] | add > 0 then "mounted" else "unmounted" end),
+      tooltip: ([.[] | "<b>\(.name)</b>  \(.size)  \(title | esc)" + (
+          [(.children // [])[] | "\n  \(.name)  \(.fstype // "")  \(.label // "" | esc)" +
+            (if (mounts | length) > 0 then "  → \(mounts[0] | esc)" else "" end)] | join("")
+        )] | join("\n")) + "\n\nClick: Disks · Right-click: open, unmount, eject"
+    }' <<<"$json"
+}
+
+watch() {
+  local last="" now
+  # udisks reports plugging in, mounting and unmounting; also check every 30 s in case it restarts
+  exec 3< <(udisksctl monitor 2>/dev/null)
+  while true; do
+    now=$(status)
+    if [[ $now != "$last" ]]; then
+      echo "$now"
+      last=$now
+    fi
+    read -r -t 30 -u 3 _ || { (($? > 128)) || sleep 5; } # EOF (udisks gone): don't spin
+    sleep 0.3                                              # one update per burst of events
+    while read -r -t 0.05 -u 3 _; do :; done
+  done
+}
+
+notify() {
+  notify-send --app-name=Disks "$@"
+}
+
+menu() {
+  local json choice dev mp
+  local -a lines
+  local -A action_of
+  json=$(drives)
+
+  lines=("Open Disks")
+  action_of["Open Disks"]="disks"
+  # Fields separated by \x1f: with tabs, read would merge empty fields
+  while IFS=$'\x1f' read -r kind dev label mp title; do
+    case $kind in
+    open) choice="Open $label ($dev)" ;;
+    mount) choice="Mount $label ($dev)" ;;
+    unmount) choice="Unmount $label ($dev)" ;;
+    eject) choice="Eject $title ($dev)" ;;
+    esac
+    lines+=("$choice")
+    action_of[$choice]="$kind $dev $mp"
+  done < <(jq -r '
+    def title: [(.vendor // "" | gsub("^\\s+|\\s+$"; "")), (.model // "" | gsub("^\\s+|\\s+$"; "")), .size]
+      | map(select(. != "")) | join(" ");
+    .[] | . as $d
+    | (([$d] + ($d.children // []))[]
+        | select(.fstype != null and .fstype != "crypto_LUKS")
+        | (.label // .name) as $label
+        | [.mountpoints[]? | select(. != null)] as $m
+        | if ($m | length) > 0 then
+            ["open", .path, $label, $m[0], ""], ["unmount", .path, $label, $m[0], ""]
+          else ["mount", .path, $label, "", ""] end
+        | join("\u001f")),
+      (["eject", $d.path, "", "", ($d | title)] | join("\u001f"))
+  ' <<<"$json")
+
+  choice=$(printf '%s\n' "${lines[@]}" | vicinae dmenu -n "Drives" -p "Drives..." --no-quick-look) || exit 0
+  read -r kind dev mp <<<"${action_of[$choice]:-}"
+  case $kind in
+  disks) exec archype-launch-tui archype-disk archype-disk ;;
+  open) exec xdg-open "$mp" ;;
+  mount)
+    out=$(udisksctl mount --block-device "$dev" 2>&1) || notify --urgency=critical "Couldn't mount $dev" "$out"
+    ;;
+  unmount)
+    out=$(udisksctl unmount --block-device "$dev" 2>&1) || notify --urgency=critical "Couldn't unmount $dev" "$out"
+    ;;
+  eject)
+    # Unmount everything on it, then power it off so it can be pulled out
+    while read -r part; do
+      out=$(udisksctl unmount --block-device "$part" 2>&1) ||
+        { notify --urgency=critical "Couldn't unmount $part" "$out"; exit 1; }
+    done < <(lsblk -lnpo NAME,MOUNTPOINTS "$dev" | awk 'NF > 1 && $2 != "[SWAP]" { print $1 }')
+    if out=$(udisksctl power-off --block-device "$dev" 2>&1); then
+      notify "$dev can be removed"
+    else
+      notify --urgency=critical "Couldn't eject $dev" "$out"
+    fi
+    ;;
+  esac
+}
+
+case ${1:-} in
+watch) watch ;;
+menu) menu ;;
+*)
+  echo "Usage: archype-disk-bar watch|menu" >&2
+  exit 1
+  ;;
+esac

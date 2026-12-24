@@ -8,6 +8,7 @@
   "modules-center": ["clock"],
   "modules-right": [
     "tray",
+    "custom/disks",
     "custom/keyboard",
     "bluetooth",
     "custom/vpn",
@@ -78,6 +79,14 @@
     "on-click": "archype-launch-tui nmtui nmtui"
   },
   // Shown once a VPN exists (network unit, archype-vpn). archype-vpn sends the signal on changes.
+  // Removable drives (disks unit): shown only while one is plugged in; replaces udiskie's tray icon
+  "custom/disks": {
+    "exec": "archype-disk-bar watch",
+    "return-type": "json",
+    "restart-interval": 10,
+    "on-click": "archype-launch-tui archype-disk archype-disk",
+    "on-click-right": "archype-disk-bar menu"
+  },
   "custom/vpn": {
     "exec": "archype-vpn status",
     "return-type": "json",

@@ -34,6 +34,12 @@ if [[ -n $HYPRLAND_INSTANCE_SIGNATURE ]]; then
   setsid uwsm app -- archype-keyboard watch >/dev/null 2>&1 &
 fi
 
+# A running waybar reads its config only at startup; SIGUSR2 reloads config and style, so changes
+# from this install show now. Outside Hyprland the autostart starts it with the new config.
+if [[ -n $HYPRLAND_INSTANCE_SIGNATURE ]]; then
+  pkill -SIGUSR2 -x waybar || true
+fi
+
 # Brave as the default browser, unless one was already chosen
 if [[ -z "$(xdg-settings get default-web-browser 2>/dev/null)" ]]; then
   xdg-settings set default-web-browser brave-browser.desktop

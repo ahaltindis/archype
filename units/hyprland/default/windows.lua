@@ -35,7 +35,7 @@ window({ tag = "pip" }, {
 })
 
 -- Floating windows: small tools and file dialogs
-window({ class = "(Wiremix|bluetui|nmtui|wipsync|com.gabm.satty|org.gnome.NautilusPreviewer|Archype|TUI.float)" },
+window({ class = "(Wiremix|bluetui|nmtui|wipsync|archype-disk|com.gabm.satty|org.gnome.NautilusPreviewer|Archype|TUI.float)" },
   { tag = "+floating-window" })
 window({ class = "xdg-desktop-portal-gtk" }, { tag = "+floating-window" })
 -- Extension windows popped out of Brave, like Bitwarden (class is brave-<extension id>-<profile>).
@@ -43,6 +43,8 @@ window({ class = "xdg-desktop-portal-gtk" }, { tag = "+floating-window" })
 -- Web apps installed from Brave get the same kind of class, so they float too.
 window({ class = "brave-[a-p]{32}-.*" }, { float = true, center = true })
 window({ tag = "floating-window" }, { float = true, center = true, size = { 800, 600 } })
+-- Disks (archype-disk) needs room for the drive list next to the details and its dialogs
+window({ class = "archype-disk" }, { size = { 1200, 800 } })
 
 -- No transparency on media windows
 window({ class = "^(zoom|vlc|mpv|org.kde.kdenlive|com.obsproject.Studio|com.github.PintaProject.Pinta|imv|org.gnome.NautilusPreviewer)$" },

@@ -7,8 +7,9 @@ never confused with a stick. The list refreshes when a drive is plugged in or re
 SMART and hdparm data need root: they're read through pkexec and archype-disk-helper, which polkit
 lets run for a few minutes after one password.
 
-Keys: j/k move, Enter folds, i/l/s/h switch tabs, a logs since plugged in / whole boot, o raw SMART
-output, u read SMART/hdparm again, r refresh, q quit.
+Keys (arrows work like hjkl): Tab switches between the drive list and details, j/k move in the focused
+pane, h/l switch tabs, J/K scroll details from the drive list, Enter folds, a logs since plugged in /
+whole boot, o raw SMART output, u read SMART/hdparm again, r refresh, q quit.
 """
 
 import json
@@ -447,11 +448,42 @@ def text_view(output: str, headers: bool = False) -> Text:
 # ---------- UI
 
 
+class DetailScroll(VerticalScroll):
+    BINDINGS = [
+        Binding("j", "scroll_down", "Down", show=False),
+        Binding("k", "scroll_up", "Up", show=False),
+    ]
+
+
+class DetailLog(RichLog):
+    BINDINGS = [
+        Binding("j", "scroll_down", "Down", show=False),
+        Binding("k", "scroll_up", "Up", show=False),
+    ]
+
+
 class DriveTree(Tree):
+    """Up and down stop only on disks and partitions, skipping group headers and the separator."""
+
     BINDINGS = [
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
     ]
+
+    def step(self, direction: int) -> None:
+        line = self.cursor_line + direction
+        while 0 <= line <= self.last_line:
+            node = self.get_node_at_line(line)
+            if node is not None and node.data:
+                self.cursor_line = line
+                return
+            line += direction
+
+    def action_cursor_down(self) -> None:
+        self.step(1)
+
+    def action_cursor_up(self) -> None:
+        self.step(-1)
 
 
 def kv_table(rows: list[tuple[str, str]]) -> Table:
@@ -488,18 +520,35 @@ class DiskApp(App):
     TITLE = "Disks"
     CSS = """
     Screen { layout: horizontal; }
-    DriveTree { width: 52; min-width: 32; border-right: solid $foreground 20%; padding: 0 1; }
+    /* No horizontal scrolling: long labels are cut, details wrap. */
+    DriveTree { width: 52; min-width: 32; padding: 0 1; overflow-x: hidden; border-right: solid $foreground 20%; }
     TabbedContent { width: 1fr; }
+    /* Details focused: the current tab is highlighted like Textual's own focused tabs. A class, since
+       :focus-within doesn't restyle the tab labels when focus moves into the content next to them. */
+    TabbedContent.details-focused Tab.-active {
+        text-style: $block-cursor-text-style;
+        color: $block-cursor-foreground;
+        background: $block-cursor-background;
+    }
+    DetailScroll, DetailLog { overflow-x: hidden; }
     #info, #smart, #hdparm { padding: 1 2; }
     RichLog { padding: 0 1; }
     """
     BINDINGS = [
+        # Same keys in both panes: Tab switches pane, h/l switch tabs without moving focus, j/k move
+        # in the focused pane (tree cursor or details scroll), J/K scroll details from the tree.
+        # Arrows work like hjkl. Priority, so the tree and scroll views don't take them first.
+        Binding("tab", "toggle_pane", "Pane", priority=True),
+        Binding("l", "next_tab", "Tabs", key_display="h/l", priority=True),
+        Binding("right", "next_tab", "Next tab", show=False, priority=True),
+        Binding("h", "previous_tab", "Previous tab", show=False, priority=True),
+        Binding("left", "previous_tab", "Previous tab", show=False, priority=True),
+        Binding("J", "scroll_details(1)", "Scroll details", key_display="J/K", priority=True),
+        Binding("shift+down", "scroll_details(1)", "Scroll details", show=False, priority=True),
+        Binding("K", "scroll_details(-1)", "Scroll details", show=False, priority=True),
+        Binding("shift+up", "scroll_details(-1)", "Scroll details", show=False, priority=True),
         Binding("q", "quit", "Quit"),
         Binding("r", "refresh", "Refresh"),
-        Binding("i", "tab('info')", "Info"),
-        Binding("l", "tab('logs')", "Logs"),
-        Binding("s", "tab('smart')", "SMART"),
-        Binding("h", "tab('hdparm')", "hdparm"),
         Binding("a", "toggle_whole_boot", "Log range"),
         Binding("o", "toggle_raw", "Raw SMART"),
         Binding("u", "reread", "Read again"),
@@ -523,15 +572,15 @@ class DiskApp(App):
         yield tree
         with TabbedContent(initial="info"):
             with TabPane("Info", id="info"):
-                with VerticalScroll():
+                with DetailScroll():
                     yield Static(id="info-body")
             with TabPane("Logs", id="logs"):
-                yield RichLog(id="log", wrap=True, markup=False, highlight=False)
+                yield DetailLog(id="log", wrap=True, markup=False, highlight=False)
             with TabPane("SMART", id="smart"):
-                with VerticalScroll():
+                with DetailScroll():
                     yield Static(id="smart-body")
             with TabPane("hdparm", id="hdparm"):
-                with VerticalScroll():
+                with DetailScroll():
                     yield Static(id="hdparm-body")
         yield Footer()
 
@@ -650,8 +699,7 @@ class DiskApp(App):
         return text
 
     def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
-        if event.node.data:  # group headers keep showing the last drive
-            self.show(event.node.data)
+        self.show(event.node.data)  # a group header or the separator (clicked) shows nothing
 
     # --- detail panes
 
@@ -659,7 +707,8 @@ class DiskApp(App):
         self.selected = data
         info = self.query_one("#info-body", Static)
         if not data:
-            info.update(Text("No drive selected.", style="dim"))
+            for body in ("#info-body", "#smart-body", "#hdparm-body"):
+                self.query_one(body, Static).update("")
             self.query_one(RichLog).clear()
             return
         drive, dev = data
@@ -830,6 +879,51 @@ class DiskApp(App):
 
     # --- actions
 
+    TABS = ["info", "logs", "smart", "hdparm"]
+
+    def details_widget(self):
+        pane = self.query_one(TabbedContent).active_pane
+        return pane.query("DetailScroll, DetailLog").first() if pane is not None else None
+
+    def details_focused(self) -> bool:
+        return self.focused is not None and self.focused is not self.query_one(DriveTree)
+
+    def on_descendant_focus(self, event) -> None:
+        self.query_one(TabbedContent).set_class(self.details_focused(), "details-focused")
+
+    def on_descendant_blur(self, event) -> None:
+        self.call_after_refresh(
+            lambda: self.query_one(TabbedContent).set_class(self.details_focused(), "details-focused"))
+
+    def action_toggle_pane(self) -> None:
+        if self.details_focused():
+            self.query_one(DriveTree).focus()
+        elif (widget := self.details_widget()) is not None:
+            widget.focus()
+
+    def set_tab(self, tab: str) -> None:
+        """Switches tab; focus stays on the same pane (the details pane's widget changes with the tab)."""
+        tabs = self.query_one(TabbedContent)
+        if tabs.active == tab:
+            return
+        keep_details = self.details_focused()
+        tabs.active = tab
+        if keep_details:
+            self.call_after_refresh(lambda: (w := self.details_widget()) is not None and w.focus())
+
+    def action_next_tab(self) -> None:
+        i = self.TABS.index(self.query_one(TabbedContent).active)
+        self.set_tab(self.TABS[(i + 1) % len(self.TABS)])
+
+    def action_previous_tab(self) -> None:
+        i = self.TABS.index(self.query_one(TabbedContent).active)
+        self.set_tab(self.TABS[(i - 1) % len(self.TABS)])
+
+    def action_scroll_details(self, lines: int) -> None:
+        widget = self.details_widget()
+        if widget is not None:
+            widget.scroll_relative(y=lines, animate=False)
+
     def action_refresh(self) -> None:
         _journal_cache.clear()
         self.diag.clear()
@@ -837,9 +931,8 @@ class DiskApp(App):
 
     def action_toggle_raw(self) -> None:
         self.smart_raw = not self.smart_raw
-        tabs = self.query_one(TabbedContent)
-        if tabs.active != "smart":
-            tabs.active = "smart"  # tab activation updates it
+        if self.query_one(TabbedContent).active != "smart":
+            self.set_tab("smart")  # tab activation updates it
         else:
             self.update_diag()
 
@@ -848,9 +941,6 @@ class DiskApp(App):
             path = self.selected[0].path
             self.diag = {k: v for k, v in self.diag.items() if k[1] != path}
             self.update_diag()
-
-    def action_tab(self, tab: str) -> None:
-        self.query_one(TabbedContent).active = tab
 
     def action_toggle_whole_boot(self) -> None:
         self.whole_boot = not self.whole_boot

@@ -1,5 +1,15 @@
 {
   "name": "Disks",
-  "description": "External drives and flash disks: mounted when plugged in, tray icon to browse, unmount and eject. archype-disk: drives by connection, details and logs.",
-  "version": "1.0.0"
+  "description": "External drives and flash disks: mounted when plugged in, tray icon to browse, unmount and eject. archype-disk: drives by connection, details, logs, SMART and hdparm.",
+  "version": "1.0.0",
+  "system": [
+    [
+      "archype-disk-helper",
+      "/usr/local/libexec/archype-disk-helper"
+    ],
+    [
+      "org.archype.disk.policy",
+      "/usr/share/polkit-1/actions/org.archype.disk.policy"
+    ]
+  ]
 }

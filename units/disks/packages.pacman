@@ -2,3 +2,5 @@ udisks2                       # mounts drives as the user (polkit), at /run/medi
 udiskie                       # automount on plug in, notifications, tray icon
 libayatana-appindicator       # udiskie's tray icon as StatusNotifierItem, which waybar's tray shows
 python-textual                # archype-disk's TUI
+smartmontools                 # archype-disk: SMART health (smartctl)
+hdparm                        # archype-disk: ATA identify data

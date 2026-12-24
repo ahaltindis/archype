@@ -4,7 +4,11 @@
 System disks (holding /, /boot, swap, or another OS's boot partitions) are listed first so they're
 never confused with a stick. The list refreshes when a drive is plugged in or removed.
 
-Keys: j/k move, Enter folds, i/l switch tabs, a logs since plugged in / whole boot, r refresh, q quit.
+SMART and hdparm data need root: they're read through pkexec and archype-disk-helper, which polkit
+lets run for a few minutes after one password.
+
+Keys: j/k move, Enter folds, i/l/s/h switch tabs, a logs since plugged in / whole boot, o raw SMART
+output, u read SMART/hdparm again, r refresh, q quit.
 """
 
 import json
@@ -15,6 +19,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from rich.console import Group
 from rich.table import Table
 from rich.text import Text
 from textual import work
@@ -180,7 +185,7 @@ def load_drives() -> list[Drive]:
     return drives
 
 
-def usb_info(drive: Drive) -> list[tuple[str, str]]:
+def usb_info(drive: Drive) -> list[tuple[str, str | Text]]:
     if not drive.usb_port:
         return []
     base = f"/sys/bus/usb/devices/{drive.usb_port}"
@@ -194,8 +199,8 @@ def usb_info(drive: Drive) -> list[tuple[str, str]]:
             driver = os.path.basename(os.readlink(link))
             break
     rows = [
-        ("USB device", f"{name or '?'}  [dim]{ids}[/]"),
-        ("USB port", f"{drive.usb_port}  [dim](bus {drive.usb_port.split('-')[0]})[/]"),
+        ("USB device", Text.assemble(name or "?", ("  " + ids, "dim"))),
+        ("USB port", Text.assemble(drive.usb_port, (f"  (bus {drive.usb_port.split('-')[0]})", "dim"))),
         ("USB speed", USB_SPEEDS.get(speed, f"{speed} Mbps" if speed else "?")),
     ]
     if driver:
@@ -291,6 +296,154 @@ def load_logs(drive: Drive, whole_boot: bool) -> tuple[list[LogLine], bool]:
     return lines, trimmed
 
 
+# ---------- SMART and hdparm (root, through pkexec)
+
+HELPER = "/usr/local/libexec/archype-disk-helper"
+NO_DIAG_GROUPS = ("virtual", "optical")
+AUTH_FAILED = "Not authorized (password dialog cancelled). Press u to try again."
+
+# ATA attributes where any raw count above 0 is worth a look: reallocated, spin retries, end-to-end,
+# uncorrectable, command timeouts, reallocation events, pending, offline uncorrectable, soft read
+CRITICAL_ATTRS = {5, 10, 184, 187, 188, 196, 197, 198, 201}
+
+_helper_lock = threading.Lock()  # one pkexec at a time, so there's never more than one password dialog
+
+
+def helper(*args: str) -> tuple[str, str]:
+    """Runs archype-disk-helper as root. Returns (output, error message)."""
+    if not os.path.exists(HELPER):
+        return "", f"{HELPER} is missing; install the disks unit: archype-unit-install disks"
+    with _helper_lock:
+        try:
+            p = subprocess.run(["pkexec", HELPER, *args], capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            return "", "The drive didn't answer within 3 minutes."
+        except OSError as e:
+            return "", str(e)
+    if p.returncode in (126, 127):
+        return "", AUTH_FAILED
+    if p.returncode != 0:
+        return p.stdout, p.stderr.strip() or f"archype-disk-helper exited with {p.returncode}"
+    return p.stdout, ""
+
+
+def human_bytes(n) -> str:
+    if not isinstance(n, (int, float)):
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if n < 1000 or unit == "PB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+    return ""
+
+
+def dig(data: dict, *keys, default=None):
+    for key in keys:
+        if not isinstance(data, dict) or key not in data:
+            return default
+        data = data[key]
+    return data
+
+
+def smart_view(data: dict) -> Group:
+    items = []
+    passed = dig(data, "smart_status", "passed")
+    if passed is True:
+        items.append(Text("Health: PASSED", style="bold green"))
+    elif passed is False:
+        items.append(Text("Health: FAILING (the drive says it's about to fail)", style="bold red"))
+    else:
+        items.append(Text("Health: unknown (no SMART status)", style="yellow"))
+
+    dev = data.get("device", {})
+    rows: list[tuple[str, str | Text]] = [
+        ("Read as", Text.assemble(dev.get("protocol", "?"), (f"  smartctl -d {dev.get('type', '?')}", "dim"))),
+        ("Model family", data.get("model_family", "")),
+        ("Model", data.get("model_name", "") or " ".join(filter(None, (data.get("scsi_vendor"), data.get("scsi_product"))))),
+        ("Serial", data.get("serial_number", "")),
+        ("Firmware", data.get("firmware_version", "") or data.get("scsi_revision", "")),
+        ("Capacity", human_bytes(dig(data, "user_capacity", "bytes"))),
+    ]
+    rpm = data.get("rotation_rate")
+    if rpm is not None:
+        rows.append(("Rotation", "solid state" if rpm == 0 else f"{rpm} rpm"))
+    rows += [
+        ("Form factor", dig(data, "form_factor", "name", default="")),
+        ("ATA version", dig(data, "ata_version", "string", default="")),
+        ("SATA version", dig(data, "sata_version", "string", default="")),
+        ("Link speed", dig(data, "interface_speed", "current", "string", default="")),
+    ]
+    support = data.get("smart_support")
+    if support:
+        rows.append(("SMART", ("enabled" if support.get("enabled") else "disabled") if support.get("available") else "not supported"))
+    hours = dig(data, "power_on_time", "hours")
+    if hours is not None:
+        rows.append(("Power-on time", f"{hours:,} hours ({hours / 24 / 365:.1f} years)"))
+    if data.get("power_cycle_count") is not None:
+        rows.append(("Power cycles", f"{data['power_cycle_count']:,}"))
+    temp = dig(data, "temperature", "current")
+    if temp is not None:
+        rows.append(("Temperature", f"{temp} °C"))
+
+    nv = data.get("nvme_smart_health_information_log")
+    if nv:
+        warn = nv.get("critical_warning", 0)
+        rows += [
+            ("Critical warning", Text("none", style="green") if not warn else Text(f"0x{warn:02x}", style="bold red")),
+            ("Wear", f"{nv.get('percentage_used')}% of rated endurance used"),
+            ("Spare", f"{nv.get('available_spare')}% (warns below {nv.get('available_spare_threshold')}%)"),
+            ("Written", human_bytes(nv.get("data_units_written", 0) * 512000)),
+            ("Read", human_bytes(nv.get("data_units_read", 0) * 512000)),
+            ("Media errors", Text(str(nv.get("media_errors", 0)), style="bold red" if nv.get("media_errors") else "")),
+            ("Error log entries", str(nv.get("num_err_log_entries", 0))),
+            ("Unsafe shutdowns", str(nv.get("unsafe_shutdowns", 0))),
+        ]
+    items += [Text(""), kv_table(rows)]
+
+    attrs = dig(data, "ata_smart_attributes", "table", default=[])
+    if attrs:
+        table = Table(box=None, padding=(0, 2), header_style="bold", show_edge=False)
+        for col, justify in (("ID", "right"), ("Attribute", "left"), ("Value", "right"), ("Worst", "right"),
+                             ("Threshold", "right"), ("Raw", "right"), ("Failed", "left")):
+            table.add_column(col, justify=justify)
+        for a in attrs:
+            raw = dig(a, "raw", "value", default=0)
+            failed = a.get("when_failed") or ""
+            style = "bold red" if failed else "yellow" if a.get("id") in CRITICAL_ATTRS and raw else ""
+            table.add_row(str(a.get("id")), a.get("name", ""), str(a.get("value", "")), str(a.get("worst", "")),
+                          str(a.get("thresh", "")), dig(a, "raw", "string", default=str(raw)), failed, style=style)
+        items += [Text(""), Text("Attributes", style="bold underline"), table]
+
+    tests = dig(data, "ata_smart_self_test_log", "standard", "table", default=[])
+    if tests:
+        table = Table(box=None, padding=(0, 2), header_style="bold", show_edge=False)
+        for col in ("Test", "Result", "At hour"):
+            table.add_column(col)
+        for t in tests[:5]:
+            ok = dig(t, "status", "passed", default=True)
+            table.add_row(dig(t, "type", "string", default=""), dig(t, "status", "string", default=""),
+                          str(t.get("lifetime_hours", "")), style="" if ok else "bold red")
+        items += [Text(""), Text("Last self-tests", style="bold underline"), table]
+
+    messages = dig(data, "smartctl", "messages", default=[])
+    if messages:
+        items.append(Text(""))
+        for m in messages:
+            sev = m.get("severity")
+            items.append(Text(m.get("string", ""), style="red" if sev == "error" else "yellow" if sev == "warning" else "dim"))
+    items += [Text(""), Text("o: full smartctl output", style="dim")]
+    return Group(*items)
+
+
+def text_view(output: str, headers: bool = False) -> Text:
+    """Command output as text; with headers, unindented lines ending in ':' (hdparm's sections) bold."""
+    text = Text()
+    for line in output.splitlines():
+        bold = headers and line and not line[0].isspace() and line.rstrip().endswith(":")
+        text.append(line + "\n", style="bold" if bold else "")
+    return text
+
+
 # ---------- UI
 
 
@@ -307,7 +460,7 @@ def kv_table(rows: list[tuple[str, str]]) -> Table:
     table.add_column()
     for key, value in rows:
         if value:
-            table.add_row(key, Text.from_markup(value) if isinstance(value, str) else value)
+            table.add_row(key, Text(value) if isinstance(value, str) else value)
     return table
 
 
@@ -337,7 +490,7 @@ class DiskApp(App):
     Screen { layout: horizontal; }
     DriveTree { width: 52; min-width: 32; border-right: solid $foreground 20%; padding: 0 1; }
     TabbedContent { width: 1fr; }
-    #info { padding: 1 2; }
+    #info, #smart, #hdparm { padding: 1 2; }
     RichLog { padding: 0 1; }
     """
     BINDINGS = [
@@ -345,7 +498,11 @@ class DiskApp(App):
         Binding("r", "refresh", "Refresh"),
         Binding("i", "tab('info')", "Info"),
         Binding("l", "tab('logs')", "Logs"),
+        Binding("s", "tab('smart')", "SMART"),
+        Binding("h", "tab('hdparm')", "hdparm"),
         Binding("a", "toggle_whole_boot", "Log range"),
+        Binding("o", "toggle_raw", "Raw SMART"),
+        Binding("u", "reread", "Read again"),
     ]
 
     def __init__(self):
@@ -355,6 +512,8 @@ class DiskApp(App):
         self.selected = None  # (drive, device dict) under the cursor
         self._refresh_timer = None
         self._monitor: subprocess.Popen | None = None
+        self.diag: dict[tuple[str, str], tuple[str, str]] = {}  # (kind, disk path) -> (output, error)
+        self.smart_raw = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -368,6 +527,12 @@ class DiskApp(App):
                     yield Static(id="info-body")
             with TabPane("Logs", id="logs"):
                 yield RichLog(id="log", wrap=True, markup=False, highlight=False)
+            with TabPane("SMART", id="smart"):
+                with VerticalScroll():
+                    yield Static(id="smart-body")
+            with TabPane("hdparm", id="hdparm"):
+                with VerticalScroll():
+                    yield Static(id="hdparm-body")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -500,6 +665,7 @@ class DiskApp(App):
         drive, dev = data
         info.update(self.drive_info(drive) if dev is drive.dev else self.part_info(drive, dev))
         self.load_logs(drive)
+        self.update_diag()
 
     def drive_info(self, drive: Drive):
         d = drive.dev
@@ -541,8 +707,6 @@ class DiskApp(App):
                 p.get("parttypename") or p["type"], ", ".join(mountpoints(p)), p.get("fsuse%") or "",
             )
 
-        from rich.console import Group
-
         items = [heading, status, Text(""), kv_table(rows)]
         if d.get("children"):
             items += [Text(""), Text("Partitions", style="bold underline"), parts]
@@ -551,8 +715,6 @@ class DiskApp(App):
         return Group(*items)
 
     def part_info(self, drive: Drive, dev: dict):
-        from rich.console import Group
-
         heading = Text()
         heading.append(f"{dev['path']}  ", style="bold")
         heading.append(f"{dev.get('size') or ''}  on {drive.path} {drive.title}")
@@ -600,11 +762,92 @@ class DiskApp(App):
             text.append(line.message, style=style)
             log.write(text)
 
+    # --- SMART and hdparm tabs: read when the tab is open, once per drive until u or r
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        self.update_diag()
+
+    def diag_kind(self) -> str | None:
+        tab = self.query_one(TabbedContent).active
+        if tab == "smart":
+            return "smart-text" if self.smart_raw else "smart"
+        return "hdparm" if tab == "hdparm" else None
+
+    def update_diag(self) -> None:
+        kind = self.diag_kind()
+        if not kind or not self.selected:
+            return
+        drive = self.selected[0]
+        body = self.query_one("#hdparm-body" if kind == "hdparm" else "#smart-body", Static)
+        if drive.group in NO_DIAG_GROUPS:
+            body.update(Text(f"Not available for {GROUP_NAMES[drive.group].lower()} devices.", style="dim"))
+            return
+        result = self.diag.get((kind, drive.path))
+        if result is not None:
+            body.update(self.diag_view(kind, drive, result))
+            return
+        body.update(Text(f"Reading {drive.path} … (asks for your password)", style="dim"))
+        self.read_diag(drive, kind)
+
+    @work(thread=True, group="diag")
+    def read_diag(self, drive: Drive, kind: str) -> None:
+        # Moved on while waiting for an earlier read: skip this one
+        if not self.selected or self.selected[0].path != drive.path or self.diag_kind() != kind:
+            return
+        if kind == "smart-text":
+            smart = self.diag.get(("smart", drive.path))
+            dev_type = "auto"
+            if smart and smart[0]:
+                try:
+                    dev_type = json.loads(smart[0]).get("device", {}).get("type") or "auto"
+                except ValueError:
+                    pass
+            result = helper("smart-text", drive.path, dev_type)
+        else:
+            result = helper(kind, drive.path)
+        self.call_from_thread(self.diag_done, drive, kind, result)
+
+    def diag_done(self, drive: Drive, kind: str, result: tuple[str, str]) -> None:
+        self.diag[(kind, drive.path)] = result
+        if self.selected and self.selected[0].path == drive.path and self.diag_kind() == kind:
+            self.update_diag()
+
+    def diag_view(self, kind: str, drive: Drive, result: tuple[str, str]):
+        output, error = result
+        items = []
+        if error:
+            items += [Text(error, style="bold red"), Text("")]
+        if kind == "smart" and output:
+            try:
+                items.append(smart_view(json.loads(output)))
+            except ValueError:
+                items.append(text_view(output))
+        elif output:
+            if kind == "hdparm" and drive.group == "nvme":
+                items += [Text("hdparm is for ATA drives; NVMe details are in the SMART tab.", style="dim"), Text("")]
+            items.append(text_view(output, headers=kind == "hdparm"))
+        return Group(*items)
+
     # --- actions
 
     def action_refresh(self) -> None:
         _journal_cache.clear()
+        self.diag.clear()
         self.load()
+
+    def action_toggle_raw(self) -> None:
+        self.smart_raw = not self.smart_raw
+        tabs = self.query_one(TabbedContent)
+        if tabs.active != "smart":
+            tabs.active = "smart"  # tab activation updates it
+        else:
+            self.update_diag()
+
+    def action_reread(self) -> None:
+        if self.selected:
+            path = self.selected[0].path
+            self.diag = {k: v for k, v in self.diag.items() if k[1] != path}
+            self.update_diag()
 
     def action_tab(self, tab: str) -> None:
         self.query_one(TabbedContent).active = tab

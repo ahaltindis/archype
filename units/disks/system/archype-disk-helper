@@ -1,0 +1,53 @@
+#!/bin/bash
+
+# Root part of archype-disk, run through pkexec (polkit action org.archype.disk.read, which keeps the
+# authorization for a few minutes). Only reads: SMART and hdparm identify data of a whole disk.
+#
+# Usage: archype-disk-helper smart <disk>              smartctl JSON, first device type that opens
+#        archype-disk-helper smart-text <disk> <type>  smartctl -x as text
+#        archype-disk-helper hdparm <disk>             hdparm -I
+
+set -u
+cmd=${1:-}
+dev=${2:-}
+
+# auto first; USB bridges smartctl doesn't know need SAT passthrough or a bridge-specific type
+SMART_TYPES=(auto sat sat,12 usbjmicron usbprolific usbsunplus usbcypress)
+
+if ! [[ $dev =~ ^/dev/[A-Za-z0-9_/-]+$ && -b $dev && $(lsblk -dno TYPE "$dev" 2>/dev/null) == disk ]]; then
+  echo "archype-disk-helper: not a whole disk: $dev" >&2
+  exit 2
+fi
+
+case $cmd in
+smart)
+  first=""
+  for type in "${SMART_TYPES[@]}"; do
+    out=$(smartctl -j -a -d "$type" "$dev")
+    rc=$?
+    # Bit 1: the device couldn't be opened or didn't answer IDENTIFY with this type
+    if ((!(rc & 2))); then
+      printf '%s\n' "$out"
+      exit 0
+    fi
+    [[ $first ]] || first=$out
+  done
+  printf '%s\n' "$first"
+  ;;
+smart-text)
+  type=${3:-auto}
+  if [[ " ${SMART_TYPES[*]} nvme scsi ata sat,16 " != *" $type "* ]]; then
+    echo "archype-disk-helper: unknown device type: $type" >&2
+    exit 2
+  fi
+  smartctl -x -d "$type" "$dev"
+  ;;
+hdparm)
+  hdparm -I "$dev" 2>&1
+  ;;
+*)
+  echo "archype-disk-helper: unknown command: $cmd" >&2
+  exit 2
+  ;;
+esac
+exit 0

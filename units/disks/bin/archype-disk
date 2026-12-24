@@ -1,0 +1,613 @@
+#!/usr/bin/python3
+"""archype-disk: drives grouped by how they're connected, with details and kernel logs per drive.
+
+System disks (holding /, /boot, swap, or another OS's boot partitions) are listed first so they're
+never confused with a stick. The list refreshes when a drive is plugged in or removed.
+
+Keys: j/k move, Enter folds, i/l switch tabs, a logs since plugged in / whole boot, r refresh, q quit.
+"""
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+
+from rich.table import Table
+from rich.text import Text
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import VerticalScroll
+from textual.widgets import Footer, Header, RichLog, Static, TabbedContent, TabPane, Tree
+
+LSBLK_COLUMNS = (
+    "NAME,KNAME,PATH,TYPE,TRAN,HOTPLUG,RM,RO,SIZE,VENDOR,MODEL,SERIAL,REV,WWN,HCTL,ROTA,PHY-SEC,"
+    "LOG-SEC,PTTYPE,PTUUID,PARTTYPE,PARTTYPENAME,PARTLABEL,PARTUUID,FSTYPE,FSVER,LABEL,UUID,"
+    "MOUNTPOINTS,FSAVAIL,FSSIZE,FSUSE%"
+)
+
+# Order and names of the groups in the tree, by lsblk's transport (TRAN)
+GROUPS = [
+    ("system", "System"),
+    ("nvme", "NVMe"),
+    ("sata", "SATA"),
+    ("ata", "IDE / PATA"),
+    ("usb", "USB"),
+    ("mmc", "SD / MMC"),
+    ("sas", "SAS"),
+    ("virtio", "Virtio (VM)"),
+    ("optical", "Optical"),
+    ("virtual", "Virtual"),
+    ("other", "Other"),
+]
+GROUP_NAMES = dict(GROUPS)
+
+# Partition types that mean an operating system boots from this disk (GPT GUIDs and MBR ids)
+BOOT_PARTTYPES = {
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b": "EFI system partition",
+    "e3c9e316-0b5c-4db8-817d-f92df00215ae": "Windows",
+    "de94bba4-06d1-4d40-a16a-bfd50179d6ac": "Windows recovery",
+    "0xef": "EFI system partition",
+    "0x27": "Windows recovery",
+}
+
+# Mounted somewhere other than these = part of the running system
+REMOVABLE_MOUNT_PREFIXES = ("/run/media/", "/media/", "/mnt/")
+
+USB_SPEEDS = {
+    "1.5": "USB 1.0 low speed (1.5 Mbps)",
+    "12": "USB 1.1 full speed (12 Mbps)",
+    "480": "USB 2.0 high speed (480 Mbps)",
+    "5000": "USB 3.x 5 Gbps",
+    "10000": "USB 3.x 10 Gbps",
+    "20000": "USB 3.2 20 Gbps",
+    "40000": "USB4 40 Gbps",
+}
+
+
+def run(cmd: list[str]) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def read_sys(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+@dataclass
+class Drive:
+    dev: dict  # lsblk entry of the whole disk, partitions in "children"
+    group: str  # transport group (nvme, usb, ...), also kept for system disks
+    system_reasons: list[str] = field(default_factory=list)
+    sysfs: str = ""  # resolved /sys/devices/... path of the block device
+    usb_port: str = ""  # e.g. 1-2 or 3-1.4 (behind a hub)
+    mmc_host: str = ""  # e.g. mmc0
+    nvme_ctrl: str = ""  # e.g. nvme0
+
+    @property
+    def name(self) -> str:
+        return self.dev["name"]
+
+    @property
+    def path(self) -> str:
+        return self.dev["path"]
+
+    @property
+    def is_system(self) -> bool:
+        return bool(self.system_reasons)
+
+    @property
+    def title(self) -> str:
+        return " ".join(p for p in ((self.dev.get("vendor") or "").strip(), (self.dev.get("model") or "").strip()) if p)
+
+
+def descendants(dev: dict):
+    for child in dev.get("children") or []:
+        yield child
+        yield from descendants(child)
+
+
+def mountpoints(dev: dict) -> list[str]:
+    return [m for m in dev.get("mountpoints") or [] if m]
+
+
+def transport_group(dev: dict) -> str:
+    if dev["type"] == "rom":
+        return "optical"
+    if dev["type"] == "loop" or dev["name"].startswith(("zram", "ram")):
+        return "virtual"
+    if dev["name"].startswith("mmcblk"):
+        return "mmc"
+    tran = dev.get("tran") or ""
+    if tran in GROUP_NAMES:
+        return tran
+    if dev["name"].startswith("vd"):
+        return "virtio"
+    return "other"
+
+
+def system_reasons(dev: dict, group: str) -> list[str]:
+    if group == "virtual":
+        return []
+    mounts, swap, boot = [], False, []
+    for part in [dev, *descendants(dev)]:
+        for m in mountpoints(part):
+            if m == "[SWAP]":
+                swap = True
+            elif not m.startswith(REMOVABLE_MOUNT_PREFIXES):
+                mounts.append(m)
+        kind = BOOT_PARTTYPES.get((part.get("parttype") or "").lower())
+        if kind and kind not in boot:
+            boot.append(kind)
+    reasons = []
+    if mounts:
+        shown = sorted(mounts, key=len)[:4]
+        reasons.append("mounted at " + ", ".join(shown) + (" …" if len(mounts) > 4 else ""))
+    if swap:
+        reasons.append("used as swap")
+    # A plugged-in installer stick has an EFI partition too; only internal disks count for this
+    if boot and not dev.get("hotplug"):
+        reasons.append("has boot partitions: " + ", ".join(boot))
+    return reasons
+
+
+def load_drives() -> list[Drive]:
+    data = json.loads(run(["lsblk", "-J", "-o", LSBLK_COLUMNS]) or '{"blockdevices": []}')
+    drives = []
+    for dev in data["blockdevices"]:
+        if dev["type"] not in ("disk", "loop", "rom"):
+            continue
+        group = transport_group(dev)
+        drive = Drive(dev=dev, group=group, system_reasons=system_reasons(dev, group))
+        drive.sysfs = os.path.realpath(f"/sys/class/block/{dev['kname']}")
+        parts = drive.sysfs.split("/")
+        usb_ports = [p for p in parts if re.fullmatch(r"\d+-[\d.]+", p)]
+        drive.usb_port = usb_ports[-1] if usb_ports else ""
+        drive.mmc_host = next((p for p in parts if re.fullmatch(r"mmc\d+", p)), "")
+        drive.nvme_ctrl = next((p for p in reversed(parts) if re.fullmatch(r"nvme\d+", p)), "")
+        drives.append(drive)
+    return drives
+
+
+def usb_info(drive: Drive) -> list[tuple[str, str]]:
+    if not drive.usb_port:
+        return []
+    base = f"/sys/bus/usb/devices/{drive.usb_port}"
+    ids = f"{read_sys(base + '/idVendor')}:{read_sys(base + '/idProduct')}"
+    name = " ".join(p for p in (read_sys(base + "/manufacturer"), read_sys(base + "/product")) if p)
+    speed = read_sys(base + "/speed")
+    driver = ""
+    for entry in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        link = os.path.join(base, entry, "driver")
+        if entry.startswith(drive.usb_port + ":") and os.path.islink(link):
+            driver = os.path.basename(os.readlink(link))
+            break
+    rows = [
+        ("USB device", f"{name or '?'}  [dim]{ids}[/]"),
+        ("USB port", f"{drive.usb_port}  [dim](bus {drive.usb_port.split('-')[0]})[/]"),
+        ("USB speed", USB_SPEEDS.get(speed, f"{speed} Mbps" if speed else "?")),
+    ]
+    if driver:
+        note = {"uas": "UAS, faster", "usb-storage": "usb-storage (Bulk-Only)"}.get(driver, driver)
+        rows.append(("USB driver", note))
+    return rows
+
+
+# ---------- logs
+
+
+@dataclass
+class LogLine:
+    ts: int  # microseconds since epoch
+    priority: int
+    source: str
+    message: str
+
+
+def log_patterns(drive: Drive) -> tuple[re.Pattern, re.Pattern | None]:
+    """Pattern for kernel lines about this drive, and one for the line that says it was plugged in."""
+    name = re.escape(drive.dev["kname"])
+    alts = [rf"\b{name}(p?\d+)?\b"]
+    hctl = drive.dev.get("hctl")
+    if hctl:
+        alts.append(rf"\b(sd|sr|scsi) {re.escape(hctl)}\b")
+        alts.append(rf"\bscsi host{re.escape(hctl.split(':')[0])}\b")
+    connected = None
+    if drive.usb_port:
+        port = re.escape(drive.usb_port)
+        alts.append(rf"\b(usb|usb-storage|uas|hub) {port}[:\s]")
+        connected = re.compile(rf"\busb {port}: new .*USB device number")
+    if drive.nvme_ctrl:
+        alts.append(rf"\b{drive.nvme_ctrl}\b")
+    if drive.mmc_host:
+        alts.append(rf"\b{drive.mmc_host}\b")
+        connected = re.compile(rf"\b{drive.mmc_host}: new .*card")
+    return re.compile("|".join(alts)), connected
+
+
+_journal_cache: dict[tuple, tuple[float, list[dict]]] = {}
+_journal_lock = threading.Lock()
+
+
+def journal(args: list[str], max_age: float = 5.0) -> list[dict]:
+    """This boot's journal entries, kept for a few seconds so moving through the list stays quick."""
+    key = tuple(args)
+    with _journal_lock:
+        cached = _journal_cache.get(key)
+        if cached and time.monotonic() - cached[0] < max_age:
+            return cached[1]
+        out = run(["journalctl", "-b", "-o", "json", "--no-pager", *args])
+        entries = []
+        for line in out.splitlines():
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                pass
+        _journal_cache[key] = (time.monotonic(), entries)
+        return entries
+
+
+def message_of(entry: dict) -> str:
+    msg = entry.get("MESSAGE", "")
+    if isinstance(msg, list):  # journald stores non-UTF-8 messages as byte arrays
+        msg = bytes(msg).decode(errors="replace")
+    return msg
+
+
+def load_logs(drive: Drive, whole_boot: bool) -> tuple[list[LogLine], bool]:
+    """Log lines about the drive from this boot. Unless whole_boot, only since it was last plugged in
+    (kernel names like sda and USB ports are reused by every drive plugged in after it)."""
+    pattern, connected = log_patterns(drive)
+    lines = []
+    for e in journal(["-k"]):
+        msg = message_of(e)
+        if pattern.search(msg):
+            lines.append(LogLine(int(e.get("__REALTIME_TIMESTAMP", 0)), int(e.get("PRIORITY", 6)), "kernel", msg))
+    dev_pattern = re.compile(rf"/dev/{re.escape(drive.dev['kname'])}(p?\d+)?\b")
+    for source, args in (("udisks", ["-u", "udisks2"]), ("udiskie", ["--user", "-u", "archype-disks.service"])):
+        for e in journal(args):
+            msg = message_of(e)
+            if dev_pattern.search(msg):
+                lines.append(LogLine(int(e.get("__REALTIME_TIMESTAMP", 0)), int(e.get("PRIORITY", 6)), source, msg))
+    lines.sort(key=lambda line: line.ts)
+
+    trimmed = False
+    if not whole_boot and connected:
+        starts = [i for i, line in enumerate(lines) if line.source == "kernel" and connected.search(line.message)]
+        if starts and starts[-1] > 0:
+            lines = lines[starts[-1]:]
+            trimmed = True
+    return lines, trimmed
+
+
+# ---------- UI
+
+
+class DriveTree(Tree):
+    BINDINGS = [
+        Binding("j", "cursor_down", "Down", show=False),
+        Binding("k", "cursor_up", "Up", show=False),
+    ]
+
+
+def kv_table(rows: list[tuple[str, str]]) -> Table:
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style="bold", no_wrap=True)
+    table.add_column()
+    for key, value in rows:
+        if value:
+            table.add_row(key, Text.from_markup(value) if isinstance(value, str) else value)
+    return table
+
+
+def terminal_theme() -> str:
+    """Textual's ANSI theme uses the terminal's colors, so it follows the Archype theme (foot.ini).
+    Light or dark by the theme's background."""
+    path = os.path.expanduser("~/.config/archype/current/theme/foot.ini")
+    try:
+        with open(path) as f:
+            m = re.search(r"^background=([0-9a-fA-F]{6})", f.read(), re.M)
+    except OSError:
+        m = None
+    if m:
+        r, g, b = (int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4))
+        if 0.299 * r + 0.587 * g + 0.114 * b > 128:
+            return "ansi-light"
+    return "ansi-dark"
+
+
+def yes_no(value) -> str:
+    return "yes" if value else "no"
+
+
+class DiskApp(App):
+    TITLE = "Disks"
+    CSS = """
+    Screen { layout: horizontal; }
+    DriveTree { width: 52; min-width: 32; border-right: solid $foreground 20%; padding: 0 1; }
+    TabbedContent { width: 1fr; }
+    #info { padding: 1 2; }
+    RichLog { padding: 0 1; }
+    """
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("r", "refresh", "Refresh"),
+        Binding("i", "tab('info')", "Info"),
+        Binding("l", "tab('logs')", "Logs"),
+        Binding("a", "toggle_whole_boot", "Log range"),
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.drives: list[Drive] = []
+        self.whole_boot = False
+        self.selected = None  # (drive, device dict) under the cursor
+        self._refresh_timer = None
+        self._monitor: subprocess.Popen | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        tree = DriveTree("Drives", id="tree")
+        tree.show_root = False
+        tree.guide_depth = 3
+        yield tree
+        with TabbedContent(initial="info"):
+            with TabPane("Info", id="info"):
+                with VerticalScroll():
+                    yield Static(id="info-body")
+            with TabPane("Logs", id="logs"):
+                yield RichLog(id="log", wrap=True, markup=False, highlight=False)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.theme = terminal_theme()
+        self.load()
+        self.query_one(DriveTree).focus()
+        threading.Thread(target=self.watch_udev, daemon=True).start()
+
+    def on_unmount(self) -> None:
+        if self._monitor:
+            self._monitor.terminate()
+
+    # --- hotplug
+
+    def watch_udev(self) -> None:
+        try:
+            self._monitor = subprocess.Popen(
+                ["udevadm", "monitor", "--udev", "--subsystem-match=block"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            )
+        except OSError:
+            return
+        for line in self._monitor.stdout:
+            if line.startswith("UDEV"):
+                self.call_from_thread(self.schedule_load)
+
+    def schedule_load(self) -> None:
+        # Plugging a drive in fires a burst of events (disk, partitions, mounts); load once after it
+        if self._refresh_timer:
+            self._refresh_timer.stop()
+        self._refresh_timer = self.set_timer(0.8, self.load)
+
+    # --- tree
+
+    def load(self) -> None:
+        keep = self.selected[1]["path"] if self.selected else None
+        self.drives = load_drives()
+        tree = self.query_one(DriveTree)
+        tree.clear()
+        by_group: dict[str, list[Drive]] = {}
+        for drive in self.drives:
+            by_group.setdefault("system" if drive.is_system else drive.group, []).append(drive)
+
+        cursor_node = None
+        for key, label in GROUPS:
+            drives = by_group.get(key)
+            if not drives:
+                continue
+            style = "bold red" if key == "system" else "bold"
+            group_node = tree.root.add(Text(label, style=style), expand=True)
+            for drive in drives:
+                node = group_node.add(
+                    self.drive_label(drive, key == "system"), data=(drive, drive.dev), expand=True,
+                    allow_expand=bool(drive.dev.get("children")),
+                )
+                if drive.path == keep:
+                    cursor_node = node
+                for child in drive.dev.get("children") or []:
+                    found = self.add_part(node, drive, child, keep)
+                    cursor_node = cursor_node or found
+        n = sum(1 for d in self.drives if d.group != "virtual")
+        self.sub_title = f"{n} drive{'s' if n != 1 else ''}"
+
+        if cursor_node is not None:
+            self.call_after_refresh(tree.move_cursor, cursor_node)
+        else:
+            self.selected = None
+            self.call_after_refresh(self.select_first)
+
+    def select_first(self) -> None:
+        tree = self.query_one(DriveTree)
+        for line in range(tree.last_line + 1):
+            node = tree.get_node_at_line(line)
+            if node is not None and node.data:
+                tree.move_cursor(node)
+                return
+        self.show(None)
+
+    def add_part(self, parent, drive: Drive, dev: dict, keep):
+        node = parent.add(self.part_label(dev), data=(drive, dev), expand=True, allow_expand=bool(dev.get("children")))
+        found = node if dev["path"] == keep else None
+        for child in dev.get("children") or []:
+            found = self.add_part(node, drive, child, keep) or found
+        return found
+
+    @staticmethod
+    def drive_label(drive: Drive, system: bool) -> Text:
+        text = Text()
+        text.append(drive.name, style="bold")
+        text.append(f"  {drive.dev.get('size') or ''}")
+        if drive.title:
+            text.append(f"  {drive.title}", style="dim" if not system else "")
+        if system and drive.group in GROUP_NAMES:
+            text.append(f"  {GROUP_NAMES[drive.group]}", style="dim")
+        return text
+
+    @staticmethod
+    def part_label(dev: dict) -> Text:
+        text = Text()
+        text.append(dev["name"])
+        text.append(f"  {dev.get('size') or ''}", style="dim")
+        fs = dev.get("fstype") or (dev["type"] if dev["type"] != "part" else "")
+        if fs:
+            text.append(f"  {fs}", style="cyan")
+        if dev.get("label"):
+            text.append(f"  {dev['label']}")
+        mounts = mountpoints(dev)
+        if mounts:
+            text.append(f"  → {mounts[0]}" + (" …" if len(mounts) > 1 else ""), style="green")
+        return text
+
+    def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
+        if event.node.data:  # group headers keep showing the last drive
+            self.show(event.node.data)
+
+    # --- detail panes
+
+    def show(self, data) -> None:
+        self.selected = data
+        info = self.query_one("#info-body", Static)
+        if not data:
+            info.update(Text("No drive selected.", style="dim"))
+            self.query_one(RichLog).clear()
+            return
+        drive, dev = data
+        info.update(self.drive_info(drive) if dev is drive.dev else self.part_info(drive, dev))
+        self.load_logs(drive)
+
+    def drive_info(self, drive: Drive):
+        d = drive.dev
+        heading = Text()
+        heading.append(f"{drive.path}  ", style="bold")
+        heading.append(f"{d.get('size') or ''}  {drive.title}")
+        if drive.is_system:
+            status = Text("System disk: " + "; ".join(drive.system_reasons), style="bold red")
+        else:
+            status = Text("Not a system disk", style="green")
+
+        rows = [
+            ("Connection", GROUP_NAMES.get(drive.group, drive.group)),
+            ("Vendor", (d.get("vendor") or "").strip()),
+            ("Model", (d.get("model") or "").strip()),
+            ("Serial", d.get("serial") or ""),
+            ("Firmware", d.get("rev") or ""),
+            ("WWN", d.get("wwn") or ""),
+            ("Size", d.get("size") or ""),
+            ("Sectors", f"{d.get('log-sec')} logical, {d.get('phy-sec')} physical"),
+            ("Kind", "spinning disk" if d.get("rota") else "solid state"),
+            ("Removable", yes_no(d.get("rm"))),
+            ("Hotplug", yes_no(d.get("hotplug"))),
+            ("Read-only", yes_no(d.get("ro"))),
+            ("Partitions", (d.get("pttype") or "none").upper() if d.get("pttype") in ("gpt", "dos") else (d.get("pttype") or "none")),
+            ("SCSI address", d.get("hctl") or ""),
+            ("Kernel name", d["kname"]),
+            *usb_info(drive),
+        ]
+        if d.get("fstype"):  # a filesystem on the whole disk, no partition table
+            rows.append(("Filesystem", f"{d['fstype']} {d.get('fsver') or ''}  {d.get('label') or ''}"))
+
+        parts = Table(box=None, padding=(0, 2), header_style="bold", show_edge=False)
+        for col in ("Name", "Size", "Filesystem", "Label", "Type", "Mounted at", "Used"):
+            parts.add_column(col)
+        for p in descendants(d):
+            parts.add_row(
+                p["name"], p.get("size") or "", p.get("fstype") or "", p.get("label") or "",
+                p.get("parttypename") or p["type"], ", ".join(mountpoints(p)), p.get("fsuse%") or "",
+            )
+
+        from rich.console import Group
+
+        items = [heading, status, Text(""), kv_table(rows)]
+        if d.get("children"):
+            items += [Text(""), Text("Partitions", style="bold underline"), parts]
+        if drive.group == "usb" and d.get("rota") and drive.dev.get("rm"):
+            items += [Text(""), Text("USB bridges often report flash drives as spinning disks.", style="dim")]
+        return Group(*items)
+
+    def part_info(self, drive: Drive, dev: dict):
+        from rich.console import Group
+
+        heading = Text()
+        heading.append(f"{dev['path']}  ", style="bold")
+        heading.append(f"{dev.get('size') or ''}  on {drive.path} {drive.title}")
+        mounts = mountpoints(dev)
+        used = ""
+        if dev.get("fssize"):
+            used = f"{dev.get('fsuse%')} of {dev['fssize']} used, {dev.get('fsavail')} free"
+        rows = [
+            ("Type", dev.get("parttypename") or dev["type"]),
+            ("Filesystem", f"{dev.get('fstype') or ''} {dev.get('fsver') or ''}".strip()),
+            ("Label", dev.get("label") or ""),
+            ("UUID", dev.get("uuid") or ""),
+            ("Partition label", dev.get("partlabel") or ""),
+            ("Partition UUID", dev.get("partuuid") or ""),
+            ("Mounted at", "\n".join(mounts) if mounts else "not mounted"),
+            ("Space", used),
+            ("Read-only", yes_no(dev.get("ro"))),
+        ]
+        return Group(heading, Text(""), kv_table(rows))
+
+    @work(thread=True, exclusive=True, group="logs")
+    def load_logs(self, drive: Drive) -> None:
+        lines, trimmed = load_logs(drive, self.whole_boot)
+        self.call_from_thread(self.write_logs, drive, lines, trimmed)
+
+    def write_logs(self, drive: Drive, lines: list[LogLine], trimmed: bool) -> None:
+        if not self.selected or self.selected[0].path != drive.path:
+            return
+        log = self.query_one(RichLog)
+        log.clear()
+        if trimmed:
+            log.write(Text("Since it was plugged in (a: whole boot)", style="dim italic"))
+        elif self.whole_boot:
+            log.write(Text("Whole boot (a: since plugged in)", style="dim italic"))
+        if not lines:
+            log.write(Text("No log lines about this drive in this boot.", style="dim"))
+            return
+        from datetime import datetime
+
+        for line in lines:
+            text = Text()
+            text.append(datetime.fromtimestamp(line.ts / 1e6).strftime("%H:%M:%S "), style="dim")
+            text.append(f"{line.source:<8}", style="magenta" if line.source != "kernel" else "blue")
+            style = "bold red" if line.priority <= 3 else "yellow" if line.priority == 4 else ""
+            text.append(line.message, style=style)
+            log.write(text)
+
+    # --- actions
+
+    def action_refresh(self) -> None:
+        _journal_cache.clear()
+        self.load()
+
+    def action_tab(self, tab: str) -> None:
+        self.query_one(TabbedContent).active = tab
+
+    def action_toggle_whole_boot(self) -> None:
+        self.whole_boot = not self.whole_boot
+        if self.selected:
+            self.load_logs(self.selected[0])
+        self.notify("Logs: whole boot" if self.whole_boot else "Logs: since plugged in", timeout=2)
+
+
+if __name__ == "__main__":
+    DiskApp().run()

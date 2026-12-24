@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Disks
+Comment=Drives by connection, details and logs (archype-disk)
+Exec=archype-launch-tui archype-disk archype-disk
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Utility;
+Keywords=disk;drive;usb;flash;format;smart;partition;

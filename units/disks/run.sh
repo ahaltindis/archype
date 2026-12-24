@@ -13,3 +13,13 @@ if ya pkg list | grep -q 'yazi-rs/plugins:mount'; then
 else
   ya pkg add yazi-rs/plugins:mount
 fi
+
+# Disks (archype-disk) in the launcher
+install_system_file() {
+  if ! cmp -s "$1" "$2"; then
+    sudo install -Dm644 "$1" "$2"
+  fi
+}
+for entry in "$UNIT_PATH"/xdg/applications/*.desktop; do
+  install_system_file "$entry" "/usr/local/share/applications/$(basename "$entry")"
+done

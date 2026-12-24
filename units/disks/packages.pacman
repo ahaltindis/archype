@@ -1,3 +1,4 @@
 udisks2                       # mounts drives as the user (polkit), at /run/media/$USER/<label>
 udiskie                       # automount on plug in, notifications, tray icon
 libayatana-appindicator       # udiskie's tray icon as StatusNotifierItem, which waybar's tray shows
+python-textual                # archype-disk's TUI

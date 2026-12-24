@@ -7,21 +7,25 @@ never confused with a stick. The list refreshes when a drive is plugged in or re
 SMART and hdparm data need root: they're read through pkexec and archype-disk-helper, which polkit
 lets run for a few minutes after one password.
 
-f formats the selected drive (not system disks): erases it and makes one exFAT or FAT32 partition,
-through pkexec and archype-disk-format, after you type the drive's name.
+f formats the selected drive (not system disks): erases it and makes one exFAT or FAT32 partition.
+b copies a drive into an image file with ddrescue (resumes a stopped copy), w writes an image file
+(.img/.iso, .xz/.zst/.gz) to a drive (not system disks). Copies run in the background; x stops them.
+Writing goes through pkexec and archype-disk-write, after you type the drive's name.
 
 Keys (arrows work like hjkl): Tab switches between the drive list and details, j/k move in the focused
 pane, h/l switch tabs, J/K scroll details from the drive list, Enter folds, a logs since plugged in /
-whole boot, o raw SMART output, u read SMART/hdparm again, f format, r refresh, q quit.
+whole boot, o raw SMART output, u read SMART/hdparm again, f format, b save image, w write image, x stop, r refresh, q quit.
 """
 
 import json
 import os
+import shutil
 import re
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from rich.console import Group
 from rich.table import Table
@@ -32,8 +36,10 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
-    Button, Footer, Header, Input, Label, RadioButton, RadioSet, RichLog, Static, TabbedContent, TabPane, Tree,
+    Button, Footer, Header, Input, Label, OptionList, ProgressBar, RadioButton, RadioSet, RichLog, Static,
+    TabbedContent, TabPane, Tree,
 )
+from textual.widgets.option_list import Option
 
 LSBLK_COLUMNS = (
     "NAME,KNAME,PATH,TYPE,TRAN,HOTPLUG,RM,RO,SIZE,VENDOR,MODEL,SERIAL,REV,WWN,HCTL,ROTA,PHY-SEC,"
@@ -454,7 +460,7 @@ def text_view(output: str, headers: bool = False) -> Text:
 # ---------- UI
 
 
-FORMAT_HELPER = "/usr/local/libexec/archype-disk-format"
+WRITE_HELPER = "/usr/local/libexec/archype-disk-write"
 LABEL_MAX = {"exfat": 15, "fat32": 11}
 LABEL_RE = re.compile(r"^[A-Za-z0-9_. -]*$")
 
@@ -467,9 +473,9 @@ def label_error(fs: str, label: str) -> str:
     return ""
 
 
-def format_drive(drive: Drive, table: str, fs: str, label: str) -> str:
-    """Unmounts the drive's filesystems as the user (udisks, so udiskie's mount folders go too), then
-    erases and formats it as root. Returns an error message, or "" when it worked."""
+def unmount_drive(drive: Drive) -> str:
+    """Unmounts the drive's filesystems as the user (udisks, so udiskie's mount folders go too).
+    Returns an error message, or "" when nothing is mounted any more."""
     for dev in descendants(drive.dev):
         for m in mountpoints(dev):
             if m == "[SWAP]":
@@ -479,18 +485,30 @@ def format_drive(drive: Drive, table: str, fs: str, label: str) -> str:
             if p.returncode != 0:
                 return f"Couldn't unmount {dev['path']} ({m}): {p.stderr.strip()}"
             break
-    if not os.path.exists(FORMAT_HELPER):
-        return f"{FORMAT_HELPER} is missing; install the disks unit: archype-unit-install disks"
+    return ""
+
+
+def missing_write_helper() -> str:
+    if os.path.exists(WRITE_HELPER):
+        return ""
+    return f"{WRITE_HELPER} is missing; install the disks unit: archype-unit-install disks"
+
+
+def format_drive(drive: Drive, table: str, fs: str, label: str) -> str:
+    """Unmounts the drive, then erases and formats it as root. Returns an error message, or ""."""
+    error = unmount_drive(drive) or missing_write_helper()
+    if error:
+        return error
     with _helper_lock:
         try:
-            p = subprocess.run(["pkexec", FORMAT_HELPER, drive.path, table, fs, label],
+            p = subprocess.run(["pkexec", WRITE_HELPER, "format", drive.path, table, fs, label],
                                capture_output=True, text=True, timeout=600)
         except subprocess.TimeoutExpired:
             return "Formatting didn't finish within 10 minutes."
     if p.returncode in (126, 127):
         return "Not authorized (password dialog cancelled); nothing was changed."
     if p.returncode != 0:
-        return p.stderr.strip() or f"archype-disk-format exited with {p.returncode}"
+        return p.stderr.strip() or f"archype-disk-write exited with {p.returncode}"
     return ""
 
 
@@ -584,6 +602,316 @@ class FormatScreen(ModalScreen):
         self.dismiss(None)
 
 
+# ---------- disk images
+
+IMAGE_DIR = os.path.expanduser("~/Images")
+IMAGE_SEARCH_DIRS = [IMAGE_DIR, os.path.expanduser("~/Downloads")]
+IMAGE_RE = re.compile(r"\.(img|iso|raw|bin)(\.(xz|zst|gz))?$", re.I)
+
+
+def disk_bytes(drive: Drive) -> int:
+    sectors = read_sys(f"/sys/class/block/{drive.dev['kname']}/size")
+    return int(sectors) * 512 if sectors.isdigit() else 0
+
+
+def short_path(path: str) -> str:
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def image_size(path: str) -> int | None:
+    """Size the image has once written to a disk (decompressed), or None when it can't be told."""
+    try:
+        if path.endswith(".xz"):
+            for line in run(["xz", "--robot", "-l", path]).splitlines():
+                fields = line.split("\t")
+                if fields[0] == "totals" and len(fields) > 4 and fields[4].isdigit():
+                    return int(fields[4])
+            return None
+        if path.endswith(".zst"):
+            m = re.search(r"Decompressed Size:.*\((\d+) B\)", run(["zstd", "-lv", path]))
+            return int(m.group(1)) if m else None
+        if path.endswith(".gz"):
+            return None  # gzip only keeps the size modulo 4 GiB
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
+def find_images() -> list[str]:
+    found = []
+    for folder in IMAGE_SEARCH_DIRS:
+        try:
+            for entry in os.scandir(folder):
+                if entry.is_file() and IMAGE_RE.search(entry.name):
+                    found.append(entry.path)
+        except OSError:
+            pass
+    return sorted(found, key=lambda f: os.path.getmtime(f), reverse=True)[:40]
+
+
+def unfinished_copy(image: str) -> bool:
+    """A ddrescue copy into this image was stopped: its map still has areas that weren't tried."""
+    try:
+        with open(image + ".map") as f:
+            return any(len(fl) >= 3 and fl[1].startswith("0x") and fl[2] in "?*/"
+                       for fl in (line.split() for line in f if not line.startswith("#")))
+    except OSError:
+        return False
+
+
+def read_map(path: str) -> tuple[int, int]:
+    """Rescued and unreadable bytes so far, from a ddrescue map file."""
+    rescued = bad = 0
+    try:
+        with open(path) as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3 and not line.startswith("#") and fields[1].startswith("0x"):
+                    size = int(fields[1], 16)
+                    if fields[2] == "+":
+                        rescued += size
+                    elif fields[2] == "-":
+                        bad += size
+    except (OSError, ValueError):
+        pass
+    return rescued, bad
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")
+
+
+class DialogScreen(ModalScreen):
+    """Shared look and keys of archype-disk's dialogs: Esc cancels."""
+
+    DEFAULT_CSS = """
+    DialogScreen { align: center middle; }
+    .dialog { width: 80; height: auto; max-height: 100%; border: round $accent; padding: 1 2; background: $surface; }
+    .dialog.danger { border: round $error; }
+    .dialog Label { margin-top: 1; text-style: bold; }
+    .dialog Input { width: 100%; }
+    .dialog OptionList { height: auto; max-height: 10; }
+    .warning, .problem { color: $error; height: auto; }
+    .note { color: $warning; height: auto; }
+    .buttons { height: auto; margin-top: 1; align-horizontal: right; }
+    .buttons Button { margin-left: 2; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class BackupScreen(DialogScreen):
+    """Asks where to save a drive's image. Returns the image path, or None."""
+
+    def __init__(self, drive: Drive):
+        super().__init__()
+        self.drive = drive
+        name = slug(drive.title) or drive.name
+        self.default = os.path.join(IMAGE_DIR, f"{name}-{datetime.now():%Y-%m-%d}.img")
+
+    def compose(self) -> ComposeResult:
+        d = self.drive
+        with Vertical(classes="dialog"):
+            yield Static(Text.assemble(("Save image of ", "bold"), (d.path, "bold"),
+                                       f"  {d.dev.get('size') or ''}  {d.title}"))
+            if d.is_system or any(mountpoints(p) for p in descendants(d.dev)):
+                yield Static("Mounted filesystems can change while they're copied; the image may not be "
+                             "consistent. Unmount them first if you can.", classes="note")
+            yield Label("Image file")
+            yield Input(value=short_path(self.default), id="path")
+            yield Static("", id="state")
+            yield Static("Copied with ddrescue: easy areas first, then retries of unreadable ones. Stopping "
+                         "keeps a .map next to the image; saving to the same file again resumes.", classes="note")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Save image", variant="primary", id="go")
+
+    def on_mount(self) -> None:
+        path = self.query_one("#path", Input)
+        path.focus()
+        path.cursor_position = len(path.value)
+        self.validate()
+
+    def path(self) -> str:
+        return os.path.abspath(os.path.expanduser(self.query_one("#path", Input).value.strip()))
+
+    def validate(self) -> bool:
+        path, size = self.path(), disk_bytes(self.drive)
+        problem, lines = "", []
+        if not IMAGE_RE.search(path) or path.endswith((".xz", ".zst", ".gz")):
+            problem = "Name it .img (or .iso for a CD/DVD)"
+        elif os.path.exists(path) and not os.path.exists(path + ".map"):
+            problem = "That file already exists (and isn't a stopped copy to resume)"
+        elif os.path.exists(path) and not os.path.isfile(path):
+            problem = "Not a regular file"
+        if os.path.exists(path + ".map"):
+            rescued, bad = read_map(path + ".map")
+            lines.append(f"Resumes the copy: {human_bytes(rescued)} of {human_bytes(size)} done"
+                         + (f", {human_bytes(bad)} unreadable so far" if bad else ""))
+        folder = os.path.dirname(path)
+        probe = folder
+        while probe and not os.path.isdir(probe):
+            probe = os.path.dirname(probe)
+        if probe:
+            free = shutil.disk_usage(probe).free
+            lines.append(f"Drive size {human_bytes(size)}, {human_bytes(free)} free in {short_path(probe)}")
+            if free < size:
+                lines.append("Might not fit; empty areas of the drive are skipped (sparse), so it can still work")
+        state = self.query_one("#state", Static)
+        state.update(Text("\n".join([problem] if problem else lines), style="red" if problem else ""))
+        self.query_one("#go", Button).disabled = bool(problem)
+        return not problem
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.validate()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self.validate():
+            self.dismiss(self.path())
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "go" and self.validate():
+            self.dismiss(self.path())
+        elif event.button.id == "cancel":
+            self.dismiss(None)
+
+
+class RestoreScreen(DialogScreen):
+    """Asks which image to write to a drive, and for its name. Returns the image path, or None."""
+
+    def __init__(self, drive: Drive):
+        super().__init__()
+        self.drive = drive
+        self.images = find_images()
+
+    def compose(self) -> ComposeResult:
+        d = self.drive
+        with Vertical(classes="dialog danger"):
+            yield Static(Text.assemble(("Write image to ", "bold"), (d.path, "bold"),
+                                       f"  {d.dev.get('size') or ''}  {d.title}"))
+            what = []
+            for p in descendants(d.dev):
+                desc = " ".join(filter(None, (p.get("fstype"), p.get("label"), ", ".join(mountpoints(p)))))
+                what.append(f"  {p['name']}  {p.get('size') or ''}  {desc}".rstrip())
+            yield Static("Everything on this drive will be replaced:\n" + ("\n".join(what) if what else "  (empty)"),
+                         classes="warning", markup=False)
+            yield Label("Images in ~/Images and ~/Downloads")
+            if self.images:
+                options = []
+                for path in self.images:
+                    when = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d")
+                    label = Text.assemble(os.path.basename(path), (f"  {human_bytes(os.path.getsize(path))}  {when}", "dim"))
+                    if unfinished_copy(path):
+                        label.append("  unfinished copy", style="yellow")
+                    options.append(Option(label, id=path))
+                yield OptionList(*options, id="images")
+            else:
+                yield Static("(none found; type a path below)", classes="note")
+            yield Label("Image file")
+            yield Input(value=short_path(self.images[0]) if self.images else "", id="path")
+            yield Static("", id="state")
+            yield Label(f"Type {d.name} to replace everything on it")
+            yield Input(placeholder=d.name, id="confirm")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Write image", variant="error", id="go", disabled=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#images" if self.images else "#path").focus()
+        self.validate()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        path = self.query_one("#path", Input)
+        path.value = short_path(event.option.id)
+        path.cursor_position = len(path.value)  # shows the end, where the file name is
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.query_one("#confirm", Input).focus()
+
+    def path(self) -> str:
+        return os.path.abspath(os.path.expanduser(self.query_one("#path", Input).value.strip()))
+
+    def validate(self) -> bool:
+        path, disk = self.path(), disk_bytes(self.drive)
+        problem, info = "", ""
+        if not os.path.isfile(path):
+            problem = "No such file"
+        elif not os.access(path, os.R_OK):
+            problem = "Can't read that file"
+        else:
+            size = image_size(path)
+            if size == 0:
+                problem = "The file is empty"
+            elif size is None:
+                info = f"Size once written: unknown (gzip); drive is {human_bytes(disk)}"
+            elif size > disk:
+                problem = f"The image needs {human_bytes(size)}; the drive has {human_bytes(disk)}"
+            else:
+                info = f"Writes {human_bytes(size)} to the {human_bytes(disk)} drive"
+                if unfinished_copy(path):
+                    info += "; this copy was stopped before the end (save it again to finish)"
+        self.query_one("#state", Static).update(Text(problem or info, style="red" if problem else ""))
+        ok = not problem and self.query_one("#confirm", Input).value.strip() == self.drive.name
+        self.query_one("#go", Button).disabled = not ok
+        return ok
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.validate()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self.validate():
+            self.dismiss(self.path())
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "go" and self.validate():
+            self.dismiss(self.path())
+        elif event.button.id == "cancel":
+            self.dismiss(None)
+
+
+@dataclass
+class Job:
+    kind: str  # backup or restore
+    drive: Drive
+    image: str
+    total: int | None  # bytes to copy, None when unknown
+    done: int = 0
+    bad: int = 0
+    proc: subprocess.Popen | None = None
+    stopping: bool = False
+    samples: list = field(default_factory=list)  # (time, done) of the last seconds, for the speed
+
+    def describe(self) -> str:
+        arrow = f"{self.drive.name} → {short_path(self.image)}" if self.kind == "backup" else \
+            f"{short_path(self.image)} → {self.drive.name}"
+        return ("Saving " if self.kind == "backup" else "Writing ") + arrow
+
+    def status(self) -> str:
+        parts = [human_bytes(self.done) + (f" of {human_bytes(self.total)}" if self.total else "")]
+        if len(self.samples) >= 2:
+            (t0, d0), (t1, d1) = self.samples[0], self.samples[-1]
+            speed = (d1 - d0) / (t1 - t0) if t1 > t0 else 0
+            if speed > 0:
+                parts.append(f"{human_bytes(speed)}/s")
+                if self.total and self.total > self.done:
+                    left = (self.total - self.done) / speed
+                    parts.append(f"{left / 60:.0f} min left" if left >= 90 else f"{left:.0f} s left")
+        if self.bad:
+            parts.append(f"{human_bytes(self.bad)} unreadable")
+        if self.stopping:
+            parts.append("stopping …")
+        return " · ".join(parts)
+
+    def sample(self, done: int) -> None:
+        now = time.monotonic()
+        self.done = done
+        self.samples.append((now, done))
+        self.samples = [s for s in self.samples if now - s[0] <= 10]
+
+
 class DetailScroll(VerticalScroll):
     BINDINGS = [
         Binding("j", "scroll_down", "Down", show=False),
@@ -654,8 +982,9 @@ def yes_no(value) -> str:
 
 class DiskApp(App):
     TITLE = "Disks"
+    ENABLE_COMMAND_PALETTE = False
     CSS = """
-    Screen { layout: horizontal; }
+    #main { height: 1fr; }
     /* No horizontal scrolling: long labels are cut, details wrap. */
     DriveTree { width: 52; min-width: 32; padding: 0 1; overflow-x: hidden; border-right: solid $foreground 20%; }
     TabbedContent { width: 1fr; }
@@ -669,6 +998,10 @@ class DiskApp(App):
     DetailScroll, DetailLog { overflow-x: hidden; }
     #info, #smart, #hdparm { padding: 1 2; }
     RichLog { padding: 0 1; }
+    #job { height: 1; display: none; padding: 0 1; background: $panel; }
+    #job.running { display: block; }
+    #job-text { width: 1fr; }
+    #job ProgressBar { width: 40; }
     """
     BINDINGS = [
         # Same keys in both panes: Tab switches pane, h/l switch tabs without moving focus, j/k move
@@ -689,11 +1022,14 @@ class DiskApp(App):
         Binding("o", "toggle_raw", "Raw SMART"),
         Binding("u", "reread", "Read again"),
         Binding("f", "format", "Format"),
+        Binding("b", "backup", "Save image"),
+        Binding("w", "restore", "Write image"),
+        Binding("x", "stop_job", "Stop"),
     ]
     # The app's own keys, switched off while a dialog is open so they reach its fields
     OWN_ACTIONS = {
         "toggle_pane", "next_tab", "previous_tab", "scroll_details", "quit", "refresh", "toggle_whole_boot",
-        "toggle_raw", "reread", "format",
+        "toggle_raw", "reread", "format", "backup", "restore", "stop_job",
     }
 
     def __init__(self):
@@ -705,25 +1041,32 @@ class DiskApp(App):
         self._monitor: subprocess.Popen | None = None
         self.diag: dict[tuple[str, str], tuple[str, str]] = {}  # (kind, disk path) -> (output, error)
         self.smart_raw = False
+        self.job: Job | None = None
+        self._quit_asked = 0.0
 
     def compose(self) -> ComposeResult:
         yield Header()
-        tree = DriveTree("Drives", id="tree")
-        tree.show_root = False
-        tree.guide_depth = 3
-        yield tree
-        with TabbedContent(initial="info"):
-            with TabPane("Info", id="info"):
-                with DetailScroll():
-                    yield Static(id="info-body")
-            with TabPane("Logs", id="logs"):
-                yield DetailLog(id="log", wrap=True, markup=False, highlight=False)
-            with TabPane("SMART", id="smart"):
-                with DetailScroll():
-                    yield Static(id="smart-body")
-            with TabPane("hdparm", id="hdparm"):
-                with DetailScroll():
-                    yield Static(id="hdparm-body")
+        with Horizontal(id="main"):
+            tree = DriveTree("Drives", id="tree")
+            tree.show_root = False
+            tree.guide_depth = 3
+            yield tree
+            with TabbedContent(initial="info"):
+                with TabPane("Info", id="info"):
+                    with DetailScroll():
+                        yield Static(id="info-body")
+                with TabPane("Logs", id="logs"):
+                    yield DetailLog(id="log", wrap=True, markup=False, highlight=False)
+                with TabPane("SMART", id="smart"):
+                    with DetailScroll():
+                        yield Static(id="smart-body")
+                with TabPane("hdparm", id="hdparm"):
+                    with DetailScroll():
+                        yield Static(id="hdparm-body")
+        # A row of its own above the footer (two widgets docked to the bottom would overlap)
+        with Horizontal(id="job"):
+            yield Static(id="job-text")
+            yield ProgressBar(id="job-progress", show_eta=False)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -957,6 +1300,7 @@ class DiskApp(App):
 
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
         self.update_diag()
+        self.refresh_bindings()
 
     def diag_kind(self) -> str | None:
         tab = self.query_one(TabbedContent).active
@@ -1081,10 +1425,35 @@ class DiskApp(App):
     def check_action(self, action: str, parameters) -> bool | None:
         if action in self.OWN_ACTIONS and isinstance(self.screen, ModalScreen):
             return False
+        if action == "stop_job":
+            return self.job is not None  # in the footer only while a copy runs
+        # Keys for one tab only work, and show in the footer, on that tab
+        tab_actions = {"toggle_whole_boot": ("logs",), "toggle_raw": ("smart",), "reread": ("smart", "hdparm")}
+        if action in tab_actions:
+            return self.query_one(TabbedContent).active in tab_actions[action]
         return True
 
+    def busy(self) -> bool:
+        if self.job:
+            self.notify(f"{self.job.describe()} is still running (x stops it)", severity="warning")
+        return self.job is not None
+
+    def writable_drive(self, what: str) -> Drive | None:
+        """The selected drive, if it may be overwritten; otherwise says why not."""
+        if not self.selected or self.busy():
+            return None
+        drive = self.selected[0]
+        if drive.is_system:
+            self.notify(f"{drive.name} is a system disk: " + "; ".join(drive.system_reasons), title=f"Not {what}",
+                        severity="error")
+            return None
+        if drive.group in NO_DIAG_GROUPS or drive.dev["type"] != "disk":
+            self.notify(f"{drive.name} can't be written here", severity="error")
+            return None
+        return drive
+
     def action_format(self) -> None:
-        if not self.selected:
+        if not self.selected or self.busy():
             return
         drive = self.selected[0]
         if drive.is_system:
@@ -1118,6 +1487,176 @@ class DiskApp(App):
         self.diag = {k: v for k, v in self.diag.items() if k[1] != drive.path}
         _journal_cache.clear()
         self.load()
+
+    # --- disk images: one copy at a time, in the background
+
+    def action_backup(self) -> None:
+        if not self.selected or self.busy():
+            return
+        drive = self.selected[0]
+        if drive.group == "virtual":
+            self.notify(f"{drive.name} is a virtual device", severity="error")
+            return
+
+        def chosen(path) -> None:
+            if not path:
+                return
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                if not os.path.exists(path):
+                    open(path, "x").close()  # created as you, so the image stays yours
+            except OSError as e:
+                self.notify(str(e), title="Can't create the image file", severity="error")
+                return
+            self.start_job(Job("backup", drive, path, disk_bytes(drive) or None))
+
+        self.push_screen(BackupScreen(drive), chosen)
+
+    def action_restore(self) -> None:
+        drive = self.writable_drive("writing")
+        if not drive:
+            return
+
+        def chosen(path) -> None:
+            if path:
+                self.start_job(Job("restore", drive, path, image_size(path)))
+
+        self.push_screen(RestoreScreen(drive), chosen)
+
+    def start_job(self, job: Job) -> None:
+        self.job = job
+        bar = self.query_one("#job-progress", ProgressBar)
+        bar.update(total=job.total, progress=0)
+        self.query_one("#job").add_class("running")
+        self.update_job()
+        self.refresh_bindings()
+        self.notify(f"{job.describe()} … (asks for your password)", timeout=4)
+        self.run_job(job)
+
+    def update_job(self) -> None:
+        job = self.job
+        if not job:
+            return
+        # Numbers first, the file last: a long path is what gets cut
+        verb = "Saving" if job.kind == "backup" else "Writing to"
+        where = f"→ {short_path(job.image)}" if job.kind == "backup" else f"← {short_path(job.image)}"
+        text = Text.assemble((f"{verb} {job.drive.name}  ", "bold"), job.status(), ("  x: stop  ", "dim"), where,
+                             no_wrap=True, overflow="ellipsis")
+        self.query_one("#job-text", Static).update(text)
+        self.query_one("#job-progress", ProgressBar).update(progress=job.done)
+
+    @work(thread=True, group="job")
+    def run_job(self, job: Job) -> None:
+        error = missing_write_helper()
+        if not error and job.kind == "restore":
+            error = unmount_drive(job.drive)
+        if error:
+            self.call_from_thread(self.job_done, job, None, error)
+            return
+        if job.kind == "backup":
+            args = ["backup", job.drive.path, job.image]
+            job.sample(read_map(job.image + ".map")[0])
+        else:
+            args = ["restore", job.image, job.drive.path]
+        try:
+            job.proc = subprocess.Popen(["pkexec", WRITE_HELPER, *args], stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError as e:
+            self.call_from_thread(self.job_done, job, None, str(e))
+            return
+        if job.stopping:  # x pressed before it started
+            self.stop_proc(job)
+        messages = []
+        if job.kind == "backup":
+            # ddrescue saves its map every second; that's the progress
+            reader = threading.Thread(target=lambda: messages.append(job.proc.stderr.read()), daemon=True)
+            reader.start()
+            while job.proc.poll() is None:
+                job.done, job.bad = read_map(job.image + ".map")
+                job.sample(job.done)
+                self.call_from_thread(self.update_job)
+                time.sleep(1)
+            reader.join(2)
+            job.done, job.bad = read_map(job.image + ".map")
+            output = b"".join(m for m in messages if m).decode(errors="replace")
+        else:
+            # dd's status=progress: "123 bytes (...) copied, ..." lines ending in \r
+            buffer, last = b"", 0.0
+            while True:
+                chunk = os.read(job.proc.stderr.fileno(), 4096)
+                if not chunk:
+                    break
+                buffer += chunk
+                *lines, buffer = re.split(rb"[\r\n]", buffer)
+                for line in lines:
+                    m = re.match(rb"(\d+) bytes", line)
+                    if m:
+                        job.sample(int(m.group(1)))
+                    elif line.strip() and b"records in" not in line and b"records out" not in line:
+                        messages.append(line.decode(errors="replace"))
+                if time.monotonic() - last > 0.5:
+                    last = time.monotonic()
+                    self.call_from_thread(self.update_job)
+            job.proc.wait()
+            output = "\n".join(messages)
+        self.call_from_thread(self.job_done, job, job.proc.returncode, output.strip())
+
+    @staticmethod
+    def stop_proc(job: Job) -> None:
+        try:
+            job.proc.stdin.write(b"stop\n")
+            job.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def action_stop_job(self) -> None:
+        job = self.job
+        if not job or job.stopping:
+            return
+        job.stopping = True
+        if job.proc:
+            self.stop_proc(job)
+        self.update_job()
+
+    def job_done(self, job: Job, returncode: int | None, output: str) -> None:
+        self.job = None
+        self.query_one("#job").remove_class("running")
+        self.refresh_bindings()
+        name = "Saving the image" if job.kind == "backup" else "Writing the image"
+        if returncode == 0:
+            if job.kind == "backup":
+                msg = f"{short_path(job.image)}: {human_bytes(job.done)}"
+                if job.bad:
+                    msg += f", {human_bytes(job.bad)} couldn't be read (zeros in the image)"
+                self.notify(msg, title="Image saved", timeout=10, severity="warning" if job.bad else "information")
+            else:
+                self.notify(f"{job.drive.name} now holds {os.path.basename(job.image)}", title="Image written", timeout=10)
+        elif returncode in (126, 127):
+            self.notify("Not authorized (password dialog cancelled); nothing was copied.", title=name, severity="error")
+        elif job.stopping or returncode == 130:
+            hint = "save to the same file again to resume" if job.kind == "backup" else \
+                f"{job.drive.name} is only partly written"
+            self.notify(f"Stopped at {human_bytes(job.done)}; {hint}", title=name, severity="warning", timeout=10)
+        else:
+            self.notify(output or f"archype-disk-write exited with {returncode}", title=f"{name} failed",
+                        severity="error", timeout=20)
+        if job.kind == "restore":
+            self.diag = {k: v for k, v in self.diag.items() if k[1] != job.drive.path}
+            _journal_cache.clear()
+            self.load()
+
+    def action_quit(self) -> None:
+        if self.job and time.monotonic() - self._quit_asked > 5:
+            self._quit_asked = time.monotonic()
+            self.notify("A copy is running. Press q again to stop it and quit.", severity="warning")
+            return
+        if self.job and self.job.proc:
+            self.stop_proc(self.job)
+            try:
+                self.job.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+        self.exit()
 
     def action_reread(self) -> None:
         if self.selected:

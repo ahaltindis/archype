@@ -1,6 +1,6 @@
 {
   "name": "Disks",
-  "description": "External drives and flash disks: mounted when plugged in, tray icon to browse, unmount and eject. archype-disk: drives by connection, details, logs, SMART, hdparm and formatting (exFAT, FAT32).",
+  "description": "External drives and flash disks: mounted when plugged in, tray icon to browse, unmount and eject. archype-disk: drives by connection, details, logs, SMART, hdparm and formatting (exFAT, FAT32), disk images.",
   "version": "1.0.0",
   "system": [
     [
@@ -8,8 +8,8 @@
       "/usr/local/libexec/archype-disk-helper"
     ],
     [
-      "archype-disk-format",
-      "/usr/local/libexec/archype-disk-format"
+      "archype-disk-write",
+      "/usr/local/libexec/archype-disk-write"
     ],
     [
       "org.archype.disk.policy",

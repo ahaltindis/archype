@@ -1,0 +1,172 @@
+#!/bin/bash
+
+# Root part of archype-disk for everything that writes, run through pkexec (polkit action
+# org.archype.disk.write, which asks for the password every time). Checks again that a disk it
+# writes to isn't part of the running system, whatever the caller checked.
+#
+# Usage: archype-disk-write format <disk> <dos|gpt> <exfat|fat32> <label>
+#          erase the disk, one partition with exFAT or FAT32
+#        archype-disk-write backup <disk> <image>
+#          copy the disk into <image> with ddrescue; the map is <image>.map, so a stopped copy resumes.
+#          <image> must already exist, be a regular file and belong to the calling user.
+#        archype-disk-write restore <image> <disk>
+#          write <image> (.img/.iso, or .xz/.zst/.gz compressed) to the disk
+#
+# backup and restore stop when a line arrives on stdin or stdin closes (archype-disk quits).
+
+set -u
+
+fail() {
+  echo "$*" >&2
+  exit 1
+}
+
+check_disk() { # $1: device, $2...: allowed lsblk types
+  local dev=$1 type
+  shift
+  [[ $dev =~ ^/dev/[A-Za-z0-9_/-]+$ && -b $dev ]] || fail "Not a block device: $dev"
+  type=$(lsblk -dno TYPE "$dev" 2>/dev/null)
+  [[ " $* " == *" $type "* ]] || fail "Not a whole disk: $dev"
+}
+
+check_not_system() { # $1: whole disk that's about to be written
+  local dev=$1 name=${1##*/} holders
+  if lsblk -nro MOUNTPOINTS "$dev" | grep -q .; then
+    fail "Something on $dev is mounted or used as swap; unmount it first"
+  fi
+  for holders in /sys/class/block/"$name"/holders /sys/class/block/"$name"/"$name"*/holders; do
+    [[ -d $holders ]] || continue
+    if [[ -n $(ls -A "$holders") ]]; then
+      fail "$dev is in use (an open LUKS volume, LVM or RAID); close it first"
+    fi
+  done
+  if [[ $(lsblk -dno HOTPLUG "$dev" | tr -d ' ') == 0 ]]; then
+    # Internal disk with an EFI system partition or Windows on it: another OS boots from it
+    if lsblk -nro PARTTYPE "$dev" | grep -qiE '^(c12a7328-f81f-11d2-ba4b-00a0c93ec93b|e3c9e316-0b5c-4db8-817d-f92df00215ae|de94bba4-06d1-4d40-a16a-bfd50179d6ac|0xef|0x27)$'; then
+      fail "$dev has boot partitions (EFI or Windows); not writing to it"
+    fi
+  fi
+}
+
+# Runs a command in its own process group and stops it when stdin gets a line or closes.
+# Returns the command's exit status (130 when stopped).
+run_stoppable() {
+  set -m
+  "$@" </dev/null &
+  local job=$!
+  set +m
+  (
+    read -r _
+    kill -INT -- "-$job" 2>/dev/null
+  ) <&0 &
+  local watcher=$!
+  wait "$job"
+  local rc=$?
+  kill "$watcher" 2>/dev/null
+  return $rc
+}
+
+cmd_format() {
+  local dev=${1:-} table=${2:-} fs=${3:-} label=${4:-} max type part
+  check_disk "$dev" disk
+  [[ $table == dos || $table == gpt ]] || fail "Unknown partition table: $table"
+  case $fs in
+  exfat) max=15 ;;
+  fat32) max=11 ;;
+  *) fail "Unknown filesystem: $fs" ;;
+  esac
+  [[ $label =~ ^[A-Za-z0-9_.\ -]*$ && ${#label} -le $max ]] ||
+    fail "Label must be up to $max letters, digits, spaces, dots, dashes or underscores"
+  check_not_system "$dev"
+
+  if [[ $table == dos ]]; then
+    # 0x07 exFAT/NTFS, 0x0c FAT32 (LBA): the types Windows and other devices expect
+    type=$([[ $fs == exfat ]] && echo 7 || echo c)
+  else
+    type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 # Microsoft basic data
+  fi
+
+  echo "Erasing $dev"
+  wipefs -aq "$dev" || fail "wipefs failed on $dev"
+  # One partition from 1 MiB to the end
+  printf 'label: %s\nstart=2048, type=%s\n' "$table" "$type" |
+    sfdisk -q --wipe always --wipe-partitions always "$dev" || fail "Partitioning $dev failed"
+  udevadm settle
+
+  part=""
+  for _ in $(seq 50); do
+    part=$(lsblk -lnpo NAME,TYPE "$dev" | awk '$2 == "part" { print $1; exit }')
+    [[ -n $part && -b $part ]] && break
+    sleep 0.1
+  done
+  [[ -n $part && -b $part ]] || fail "The new partition on $dev didn't appear"
+
+  echo "Formatting $part as $fs"
+  if [[ $fs == exfat ]]; then
+    mkfs.exfat -L "$label" "$part" >/dev/null || fail "mkfs.exfat failed on $part"
+  else
+    mkfs.fat -F 32 -n "${label:-NO NAME}" "$part" >/dev/null || fail "mkfs.fat failed on $part"
+  fi
+  sync
+  udevadm settle
+  echo "Done: $part"
+}
+
+cmd_backup() {
+  local dev=${1:-} image=${2:-} map rc
+  check_disk "$dev" disk rom
+  map="$image.map"
+  [[ $image == /* && -f $image && ! -L $image ]] || fail "Not a regular file: $image"
+  [[ $(stat -c %u "$image") == "${PKEXEC_UID:-x}" ]] || fail "$image doesn't belong to you"
+  if [[ -e $map || -L $map ]]; then
+    [[ -f $map && ! -L $map ]] || fail "Not a regular file: $map"
+    [[ $(stat -c %u "$map") == "${PKEXEC_UID:-x}" || $(stat -c %u "$map") == 0 ]] || fail "$map doesn't belong to you"
+  fi
+  trap 'chown "$PKEXEC_UID:" "$image" "$map" 2>/dev/null' EXIT
+
+  # First everything that reads easily, then up to 3 retries of the bad areas. The map is saved
+  # every second, which is where archype-disk reads the progress.
+  run_stoppable ddrescue --sparse --no-scrape --mapfile-interval=1,1 "$dev" "$image" "$map" >/dev/null
+  rc=$?
+  ((rc == 0)) || exit $rc
+  run_stoppable ddrescue --sparse --retry-passes=3 --mapfile-interval=1,1 "$dev" "$image" "$map" >/dev/null
+}
+
+cmd_restore() {
+  local image=${1:-} dev=${2:-} size disk_size
+  [[ $image == /* && -f $image && -r $image ]] || fail "Can't read $image"
+  check_disk "$dev" disk
+  check_not_system "$dev"
+
+  local decompress=(cat)
+  case $image in
+  *.xz) decompress=(xz -dc) ;;
+  *.zst) decompress=(zstd -dcq) ;;
+  *.gz) decompress=(gzip -dc) ;;
+  *)
+    size=$(stat -Lc %s "$image")
+    disk_size=$(blockdev --getsize64 "$dev")
+    ((size <= disk_size)) || fail "The image ($size bytes) is bigger than $dev ($disk_size bytes)"
+    ;;
+  esac
+
+  echo "Writing $image to $dev"
+  wipefs -aq "$dev" || fail "wipefs failed on $dev"
+  # dd's progress goes to stderr, which archype-disk reads
+  run_stoppable bash -c '"${@:2}" <"$1" | dd of="$0" bs=4M iflag=fullblock oflag=direct conv=fsync status=progress' \
+    "$dev" "$image" "${decompress[@]}"
+  local rc=$?
+  sync
+  blockdev --rereadpt "$dev" 2>/dev/null
+  udevadm settle
+  return $rc
+}
+
+cmd=${1:-}
+shift
+case $cmd in
+format) cmd_format "$@" ;;
+backup) cmd_backup "$@" ;;
+restore) cmd_restore "$@" ;;
+*) fail "Unknown command: $cmd" ;;
+esac

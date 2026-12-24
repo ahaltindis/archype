@@ -14,15 +14,15 @@
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/archype-disk-helper</annotate>
   </action>
-  <action id="org.archype.disk.format">
-    <description>Erase and format a drive</description>
-    <message>Disks wants to erase and format a drive</message>
+  <action id="org.archype.disk.write">
+    <description>Format a drive, or copy a drive to or from an image</description>
+    <message>Disks wants to format a drive, or copy it to or from an image</message>
     <icon_name>drive-harddisk</icon_name>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
       <allow_active>auth_admin</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/archype-disk-format</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/archype-disk-write</annotate>
   </action>
 </policyconfig>

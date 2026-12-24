@@ -6,3 +6,4 @@ smartmontools                 # archype-disk: SMART health (smartctl)
 hdparm                        # archype-disk: ATA identify data
 exfatprogs                    # archype-disk: format as exFAT (mkfs.exfat)
 dosfstools                    # archype-disk: format as FAT32 (mkfs.fat)
+ddrescue                      # archype-disk: copy a disk to an image (resumable, skips bad areas first)

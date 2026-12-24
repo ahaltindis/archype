@@ -23,3 +23,6 @@ install_system_file() {
 for entry in "$UNIT_PATH"/xdg/applications/*.desktop; do
   install_system_file "$entry" "/usr/local/share/applications/$(basename "$entry")"
 done
+
+# archype-disk-format became archype-disk-write
+sudo rm -f /usr/local/libexec/archype-disk-format /usr/local/libexec/archype-disk-format.bak.*

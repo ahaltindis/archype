@@ -7,9 +7,12 @@ never confused with a stick. The list refreshes when a drive is plugged in or re
 SMART and hdparm data need root: they're read through pkexec and archype-disk-helper, which polkit
 lets run for a few minutes after one password.
 
+f formats the selected drive (not system disks): erases it and makes one exFAT or FAT32 partition,
+through pkexec and archype-disk-format, after you type the drive's name.
+
 Keys (arrows work like hjkl): Tab switches between the drive list and details, j/k move in the focused
 pane, h/l switch tabs, J/K scroll details from the drive list, Enter folds, a logs since plugged in /
-whole boot, o raw SMART output, u read SMART/hdparm again, r refresh, q quit.
+whole boot, o raw SMART output, u read SMART/hdparm again, f format, r refresh, q quit.
 """
 
 import json
@@ -26,8 +29,11 @@ from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
-from textual.widgets import Footer, Header, RichLog, Static, TabbedContent, TabPane, Tree
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import (
+    Button, Footer, Header, Input, Label, RadioButton, RadioSet, RichLog, Static, TabbedContent, TabPane, Tree,
+)
 
 LSBLK_COLUMNS = (
     "NAME,KNAME,PATH,TYPE,TRAN,HOTPLUG,RM,RO,SIZE,VENDOR,MODEL,SERIAL,REV,WWN,HCTL,ROTA,PHY-SEC,"
@@ -448,6 +454,136 @@ def text_view(output: str, headers: bool = False) -> Text:
 # ---------- UI
 
 
+FORMAT_HELPER = "/usr/local/libexec/archype-disk-format"
+LABEL_MAX = {"exfat": 15, "fat32": 11}
+LABEL_RE = re.compile(r"^[A-Za-z0-9_. -]*$")
+
+
+def label_error(fs: str, label: str) -> str:
+    if len(label) > LABEL_MAX[fs]:
+        return f"Label: at most {LABEL_MAX[fs]} characters for {'exFAT' if fs == 'exfat' else 'FAT32'}"
+    if not LABEL_RE.match(label):
+        return "Label: only letters, digits, spaces, dots, dashes and underscores"
+    return ""
+
+
+def format_drive(drive: Drive, table: str, fs: str, label: str) -> str:
+    """Unmounts the drive's filesystems as the user (udisks, so udiskie's mount folders go too), then
+    erases and formats it as root. Returns an error message, or "" when it worked."""
+    for dev in descendants(drive.dev):
+        for m in mountpoints(dev):
+            if m == "[SWAP]":
+                return f"{dev['path']} is used as swap"
+            p = subprocess.run(["udisksctl", "unmount", "--no-user-interaction", "-b", dev["path"]],
+                               capture_output=True, text=True)
+            if p.returncode != 0:
+                return f"Couldn't unmount {dev['path']} ({m}): {p.stderr.strip()}"
+            break
+    if not os.path.exists(FORMAT_HELPER):
+        return f"{FORMAT_HELPER} is missing; install the disks unit: archype-unit-install disks"
+    with _helper_lock:
+        try:
+            p = subprocess.run(["pkexec", FORMAT_HELPER, drive.path, table, fs, label],
+                               capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return "Formatting didn't finish within 10 minutes."
+    if p.returncode in (126, 127):
+        return "Not authorized (password dialog cancelled); nothing was changed."
+    if p.returncode != 0:
+        return p.stderr.strip() or f"archype-disk-format exited with {p.returncode}"
+    return ""
+
+
+class FormatScreen(ModalScreen):
+    """Asks how to format a drive. Returns {"table", "fs", "label"}, or None when cancelled."""
+
+    DEFAULT_CSS = """
+    FormatScreen { align: center middle; }
+    #dialog { width: 72; height: auto; max-height: 100%; border: round $error; padding: 1 2; background: $surface; }
+    #dialog Label { margin-top: 1; text-style: bold; }
+    #dialog RadioSet { width: 100%; border: none; padding: 0; }
+    #dialog Input { width: 100%; }
+    #warning { color: $error; }
+    #problem { color: $error; height: auto; margin-top: 1; }
+    #buttons { height: auto; margin-top: 1; align-horizontal: right; }
+    #buttons Button { margin-left: 2; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, drive: Drive):
+        super().__init__()
+        self.drive = drive
+        current = next((d.get("label") for d in [drive.dev, *descendants(drive.dev)] if d.get("label")), "")
+        current = re.sub(r"[^A-Za-z0-9_. -]", "", current or "")[:15]
+        self.default_label = current or "USB"
+
+    def compose(self) -> ComposeResult:
+        d = self.drive
+        with Vertical(id="dialog"):
+            yield Static(Text.assemble(("Format ", "bold"), (d.path, "bold"), f"  {d.dev.get('size') or ''}  {d.title}"))
+            what = []
+            for p in descendants(d.dev):
+                desc = " ".join(filter(None, (p.get("fstype"), p.get("label"), ", ".join(mountpoints(p)))))
+                what.append(f"  {p['name']}  {p.get('size') or ''}  {desc}".rstrip())
+            yield Static("Everything on this drive will be erased:\n" + ("\n".join(what) if what else "  (no partitions)"),
+                         id="warning", markup=False)
+            yield Label("Filesystem")
+            with RadioSet(id="fs"):
+                yield RadioButton("exFAT   Windows, macOS, Linux; no file size limit", value=True, id="exfat")
+                yield RadioButton("FAT32   works everywhere (TVs, car stereos); files up to 4 GB", id="fat32")
+            yield Label("Partition table")
+            with RadioSet(id="table"):
+                yield RadioButton("MBR   works with old devices", value=True, id="dos")
+                yield RadioButton("GPT", id="gpt")
+            yield Label("Label")
+            yield Input(value=self.default_label, id="label")
+            yield Label(f"Type {d.name} to erase it")
+            yield Input(placeholder=d.name, id="confirm")
+            yield Static("", id="problem")
+            with Horizontal(id="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Erase and format", variant="error", id="go", disabled=True)
+
+    def on_mount(self) -> None:
+        self.query_one("#confirm", Input).focus()
+
+    def choice(self) -> dict:
+        fs = self.query_one("#fs", RadioSet).pressed_button.id
+        label = self.query_one("#label", Input).value.strip()
+        return {
+            "fs": fs,
+            "table": self.query_one("#table", RadioSet).pressed_button.id,
+            "label": label.upper() if fs == "fat32" else label,  # FAT labels are upper case
+        }
+
+    def validate(self) -> bool:
+        c = self.choice()
+        problem = label_error(c["fs"], c["label"])
+        self.query_one("#problem", Static).update(problem)
+        ok = not problem and self.query_one("#confirm", Input).value.strip() == self.drive.name
+        self.query_one("#go", Button).disabled = not ok
+        return ok
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self.validate()
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        self.validate()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self.validate():
+            self.dismiss(self.choice())
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "go" and self.validate():
+            self.dismiss(self.choice())
+        elif event.button.id == "cancel":
+            self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class DetailScroll(VerticalScroll):
     BINDINGS = [
         Binding("j", "scroll_down", "Down", show=False),
@@ -552,7 +688,13 @@ class DiskApp(App):
         Binding("a", "toggle_whole_boot", "Log range"),
         Binding("o", "toggle_raw", "Raw SMART"),
         Binding("u", "reread", "Read again"),
+        Binding("f", "format", "Format"),
     ]
+    # The app's own keys, switched off while a dialog is open so they reach its fields
+    OWN_ACTIONS = {
+        "toggle_pane", "next_tab", "previous_tab", "scroll_details", "quit", "refresh", "toggle_whole_boot",
+        "toggle_raw", "reread", "format",
+    }
 
     def __init__(self):
         super().__init__()
@@ -935,6 +1077,47 @@ class DiskApp(App):
             self.set_tab("smart")  # tab activation updates it
         else:
             self.update_diag()
+
+    def check_action(self, action: str, parameters) -> bool | None:
+        if action in self.OWN_ACTIONS and isinstance(self.screen, ModalScreen):
+            return False
+        return True
+
+    def action_format(self) -> None:
+        if not self.selected:
+            return
+        drive = self.selected[0]
+        if drive.is_system:
+            self.notify(f"{drive.name} is a system disk: " + "; ".join(drive.system_reasons), title="Not formatting",
+                        severity="error")
+            return
+        if drive.group in NO_DIAG_GROUPS or drive.dev["type"] != "disk":
+            self.notify(f"{drive.name} can't be formatted here", severity="error")
+            return
+
+        def chosen(choice) -> None:
+            if choice:
+                self.notify(f"Formatting {drive.path} … (asks for your password)", timeout=4)
+                self.run_format(drive, choice)
+
+        self.push_screen(FormatScreen(drive), chosen)
+
+    @work(thread=True, group="format")
+    def run_format(self, drive: Drive, choice: dict) -> None:
+        error = format_drive(drive, choice["table"], choice["fs"], choice["label"])
+        self.call_from_thread(self.format_done, drive, choice, error)
+
+    def format_done(self, drive: Drive, choice: dict, error: str) -> None:
+        if error:
+            self.notify(error, title=f"Formatting {drive.name} failed", severity="error", timeout=15)
+        else:
+            fs = "exFAT" if choice["fs"] == "exfat" else "FAT32"
+            table = "MBR" if choice["table"] == "dos" else "GPT"
+            label = f' "{choice["label"]}"' if choice["label"] else ""
+            self.notify(f"{drive.name} is now {fs}{label} ({table})", title="Formatted", timeout=8)
+        self.diag = {k: v for k, v in self.diag.items() if k[1] != drive.path}
+        _journal_cache.clear()
+        self.load()
 
     def action_reread(self) -> None:
         if self.selected:

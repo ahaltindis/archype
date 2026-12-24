@@ -29,9 +29,9 @@ LSBLK_COLUMNS = (
     "MOUNTPOINTS,FSAVAIL,FSSIZE,FSUSE%"
 )
 
-# Order and names of the groups in the tree, by lsblk's transport (TRAN)
+# Order and names of the groups in the tree, by lsblk's transport (TRAN). System and virtual disks
+# go last, below a separator, so the drives you work with are on top.
 GROUPS = [
-    ("system", "System"),
     ("nvme", "NVMe"),
     ("sata", "SATA"),
     ("ata", "IDE / PATA"),
@@ -40,9 +40,11 @@ GROUPS = [
     ("sas", "SAS"),
     ("virtio", "Virtio (VM)"),
     ("optical", "Optical"),
-    ("virtual", "Virtual"),
     ("other", "Other"),
+    ("system", "System"),
+    ("virtual", "Virtual"),
 ]
+BOTTOM_GROUPS = ("system", "virtual")
 GROUP_NAMES = dict(GROUPS)
 
 # Partition types that mean an operating system boots from this disk (GPT GUIDs and MBR ids)
@@ -410,10 +412,15 @@ class DiskApp(App):
             by_group.setdefault("system" if drive.is_system else drive.group, []).append(drive)
 
         cursor_node = None
+        separated = False
         for key, label in GROUPS:
             drives = by_group.get(key)
             if not drives:
                 continue
+            if key in BOTTOM_GROUPS and not separated:
+                separated = True
+                if tree.root.children:  # only between groups, not above the first one
+                    tree.root.add_leaf(Text("─" * 44, style="dim"))
             style = "bold red" if key == "system" else "bold"
             group_node = tree.root.add(Text(label, style=style), expand=True)
             for drive in drives:

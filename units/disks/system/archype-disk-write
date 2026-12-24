@@ -125,11 +125,11 @@ cmd_backup() {
   trap 'chown "$PKEXEC_UID:" "$image" "$map" 2>/dev/null' EXIT
 
   # First everything that reads easily, then up to 3 retries of the bad areas. The map is saved
-  # every second, which is where archype-disk reads the progress.
-  run_stoppable ddrescue --sparse --no-scrape --mapfile-interval=1,1 "$dev" "$image" "$map" >/dev/null
+  # every second (where archype-disk reads the progress) and fsynced every 5 (the minimum).
+  run_stoppable ddrescue --sparse --no-scrape --mapfile-interval=1,5 "$dev" "$image" "$map" >/dev/null
   rc=$?
   ((rc == 0)) || exit $rc
-  run_stoppable ddrescue --sparse --retry-passes=3 --mapfile-interval=1,1 "$dev" "$image" "$map" >/dev/null
+  run_stoppable ddrescue --sparse --retry-passes=3 --mapfile-interval=1,5 "$dev" "$image" "$map" >/dev/null
 }
 
 cmd_restore() {
